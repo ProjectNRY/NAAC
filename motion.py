@@ -6,6 +6,7 @@ import numpy as np
 
 from .kinematics import norm, unit, turn, mul, bound
 from .anatomy import distance, CHAINS, finger_envelope
+from .guidance import Screen,palm
 
 
 def _support(x, lengths, pairs, radius, memory):
@@ -55,7 +56,8 @@ def _temporal(h, b, speed=5., accel=22.):
     return result
 
 
-def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45):
+def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45,
+         *,bias=None,progress=None):
     """Active-set least squares; upper bounds are applied in pose space."""
     n,p = prev.shape
     linear = jac/np.maximum(norm(jac)[:,None]*.016+1.15,1.e-6)
@@ -65,10 +67,12 @@ def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45):
     x = prev.copy()
     H = reg+np.eye(p)*trust
     for step in range(7):
+        if progress: progress(step,7)
         active = np.einsum('ij,ij->i',linear,x[frame]) < threshold
         a,b,f = linear[active],threshold[active],frame[active]
         e = H.copy()
         v = prev*trust
+        if bias is not None: v+=bias
         if len(f):
             # Contacts arrive in frame order.
             blocks=np.r_[0,1+np.flatnonzero(np.diff(f))]
@@ -270,8 +274,11 @@ LIMITS={'Shoulder':10.,'Arm':26.,'Fore':22.,'Hand':19.,
 
 class MotionFit:
     """Each outer pass starts from the last *evaluated* skin and its poses."""
-    def __init__(self,d,base,records,available,prior,step,*,protected=None):
+    def __init__(self,d,base,records,available,prior,step,*,protected=None,
+                 fidelity=.35,visual=1.,screen=None):
         self.d,self.base,self.step=d,base,step
+        self.fidelity,self.visual=fidelity,visual
+        self.screen=screen if screen is not None else Screen(base)
         self.g=g=Parts(d,refined=step>=3)
         self.records=records
         if protected is None:
@@ -341,6 +348,7 @@ class MotionFit:
             if is_ik:
                 self.strength[k]*=np.select([g.level==0,g.level==1],[.28,.75],1.)
         self.target=3.45
+        self._landmarks()
         self.detours=self._detours() if step>1 else []
 
     def _detours(self):
@@ -386,7 +394,15 @@ class MotionFit:
                 v1=np.einsum('tij,tkj->tki',left,normal).min(2)
                 v2=np.einsum('tij,tkj->tki',right,normal).max(2)
                 score=np.maximum(0.,self.target-v1+v2)
-                best=np.argmin((score**2).sum(0)+score.max(0)**2)
+                # Screen-space cost of a candidate bypass follows each frame's
+                # optical axis. Preserve the physical distance term for depth.
+                score2=score**2
+                if self.visual and a in self.d.tags and b in self.d.tags:
+                    mid=(self.d.pivot(a)+self.d.pivot(b))*.5
+                    _,view,_=self.screen.project(mid)
+                    projected=np.einsum('tij,tkj->tki',view[tt],normal)*self.screen.factor
+                    score2*=1.+self.visual*np.minimum(1.,norm(projected)**2)
+                best=np.argmin(score2.sum(0)+score2.max(0))
                 route=normal[:,best]
                 steps=np.where(score[:,best]>.1)[0]
                 if len(steps):
@@ -415,6 +431,7 @@ class MotionFit:
         g,d=self.g,self.d
         v=np.ascontiguousarray(d.x[:,g.index])
         piv,units={},{}
+        self.prediction={name:cur for name,(part,cur,ref,size) in self.landmarks.items()}
         for chain in self.active:
             frame=np.broadcast_to(np.eye(3),(d.n,3,3)).copy()
             delta=np.zeros((d.n,3))
@@ -427,6 +444,9 @@ class MotionFit:
                 units[k]=frame@self.units[k]
                 if k.endswith('IK'):
                     shift=mul(units[k],x[:,sl])
+                    for name,(part,cur,ref,size) in self.landmarks.items():
+                        if can_move(k,part):
+                            self.prediction[name]=self.prediction[name]+shift*self.ik_strength(part)
                     for i in np.flatnonzero(self.reach[k]):
                         v[:,g.knots[i]:g.knots[i+1]]+=self.strength[k][i]*shift[:,None]
                     continue
@@ -435,6 +455,9 @@ class MotionFit:
                 inc=turn(mul(units[k],x[:,sl]))
                 delta=mul(inc,delta-piv[k])+piv[k]
                 frame=inc@frame
+                for name,(part,cur,ref,size) in self.landmarks.items():
+                    if can_move(k,part):
+                        self.prediction[name]=mul(frame,cur)+delta
                 for i in np.flatnonzero(self.reach[k]):
                     stages[i]=(frame,delta)
             for i,(r,offset) in stages.items():
@@ -468,27 +491,117 @@ class MotionFit:
             out[:,sl]=u/self.scale[k]
         return out
 
-    def regularize(self):
+    @staticmethod
+    def ik_strength(part):
+        return .28 if part.endswith('Thigh') else .75 if part.endswith('Shin') else 1.
+
+    def _landmarks(self):
+        """Use the neutral rig's lever arms and palm width, never a model preset."""
+        self.landmarks={}
+        self.gesture={}
+        base,d=self.base,self.d
+        self.mask=np.zeros((d.n,self.width),bool)
+        self.prior_units=np.zeros((d.n,self.width))
+        for k,sl in self.slices.items():
+            self.mask[:,sl]=self.motion_mask[k][:,None]
+            if k in self.prior:
+                self.prior_units[:,sl]=self.prior[k]/self.scale[k]
+        for side in 'LR':
+            for start,middle,end in [('Arm','Fore','Hand'),('Thigh','Shin','Foot')]:
+                root,mid,tip=(side+suffix for suffix in (start,middle,end))
+                if any(k not in base.tags for k in (root,mid,tip)): continue
+                length=np.mean([norm(base.pivot(u)[0]-base.pivot(v)[0])
+                                for u,v in ((root,mid),(mid,tip))])
+                if length<1.e-6: continue
+                # A unit rotation sweeps an arc proportional to bone length.
+                size=length*np.radians(max(SCALES[start]))
+                if side+'IK' in self.keys and end=='Foot':
+                    size=max(SCALES['IK'])
+                if any(can_move(k,tip) for k in self.keys):
+                    for name in (mid,tip):
+                        self.landmarks[name]=(name,d.pivot(name),base.pivot(name),size)
+                if end!='Hand' or not self.visual or tip not in base.vi: continue
+                ids=base.vi[tip]
+                if len(ids)<3: continue
+                rest=base.x[0,ids]
+                span=norm(rest-base.pivot(tip)[0]).max()
+                # RMS spread across (not along) the hand. A pair of near hands
+                # can move as a unit without incurring the relative-position cost.
+                spread=np.sqrt(max(0.,np.linalg.eigvalsh(np.cov(rest.T))[-2]))
+                if span<1.e-6 or spread<1.e-6: continue
+                name=side+'Palm'
+                ref=palm(base,side)
+                self.landmarks[name]=(tip,ref if d is base else palm(d,side),ref,size)
+                self.gesture[name]=(span,spread)
+        self.near_hands=None
+        if len(self.gesture)==2:
+            a,b=[self.landmarks[k][2] for k in ('LPalm','RPalm')]
+            span,spread=np.array(list(self.gesture.values())).sum(0)
+            self.near_hands=1./np.sqrt(1.+(norm(a-b)/span)**2)/(spread*.5)
+
+    def regularize(self,x,piv,units,speed,accel):
+        """Normal equations around the evaluated pose, with a fixed source target.
+
+        Blend the cost of the increment with total source error. This keeps
+        the original stiffness even on pass one. Angles compose on SO(3).
+        """
         reg=np.broadcast_to(np.eye(self.width),(self.d.n,self.width,self.width)).copy()
+        bias=np.zeros_like(x)
         for key,sl in self.slices.items():
             if key.endswith('Hand'):
                 reg[:,sl,sl]+=(24.*self.fine[:,None,None])*np.eye(3)
-        for chain in self.active:
-            s=chain[0]
-            for joint,limit in ([('Fore',39.),('Hand',39.)] if chain.endswith('Arm')
-                                 else [('Shin',19.),('Foot',10.)]):
-                name=s+joint
-                if name not in self.d.tags: continue
-                p=self.d.pivot(name)
-                jac=np.zeros((self.d.n,3,self.width))
-                for k,sl in self.slices.items():
-                    if not can_move(k,name): continue
-                    if k.endswith('IK'):
-                        jac[:,:,sl]=self.units[k]/limit
-                    else:
-                        jac[:,:,sl]=_skew(p-self.pivots[k])@self.units[k]/limit
-                reg+=jac.transpose(0,2,1)@jac
-        return reg
+            if key in self.prior and self.fidelity:
+                total=self.prior_units[:,sl]+x[:,sl]
+                if not key.endswith('IK'):
+                    total=matrix_vector(turn(self.prior[key])@turn(x[:,sl]*self.scale[key]))/self.scale[key]
+                bias[:,sl]+=self.fidelity*(x[:,sl]-total)
+        # Penalise the change in velocity/acceleration vs the source as well.
+        # Linearise the temporal terms in the local bone coordinates.
+        if self.prior and self.fidelity:
+            for j,stencil,w in [(1,(-1.,1.),speed),(2,(1.,-2.,1.),accel)]:
+                diff=np.diff(self.prior_units,n=j,axis=0)
+                for i,v in enumerate(stencil):
+                    bias[i:i+len(diff)]-=self.fidelity*w*v*diff
+        def add(jac,error,weight):
+            # ||J (y - x) + e||^2. Accumulate both sides of the system so
+            # subsequent passes can move a previously corrected limb back.
+            a=jac.transpose(0,2,1)
+            reg[:]+=weight*(a@jac)
+            bias[:]+=weight*mul(a,mul(jac,x)-error)
+        screen={}
+        for name,(part,cur,ref,size) in self.landmarks.items():
+            pos=self.prediction[name]
+            jac=np.zeros((self.d.n,3,self.width))
+            for k,sl in self.slices.items():
+                if not can_move(k,part): continue
+                if k.endswith('IK'):
+                    jac[:,:,sl]=self.ik_strength(part)*units[k]
+                else:
+                    jac[:,:,sl]=_skew(pos-piv[k])@units[k]
+            jac*=self.mask[:,None,:]
+            if not name.endswith('Palm'):
+                goal=cur+self.fidelity*(ref-cur)
+                add(jac/size,(pos-goal)/size,1.)
+            if not self.visual: continue
+            delta,view,valid=self.screen.difference(ref,pos)
+            # Keep depth motion affordable. Ignore behind-camera points for
+            # this term only. All contacts still enter the collision system.
+            factor=self.screen.factor
+            local_scale=norm(view).max(1)*factor
+            gain=factor/np.maximum(1.,local_scale)
+            j2=view@jac
+            if name.endswith('Palm'):
+                screen[name]=(j2,delta,valid,gain)
+            add(j2*gain[:,None,None]/size,delta*gain[:,None]/size,self.visual)
+        if self.near_hands is not None:
+            ja,da,va,ga=screen['LPalm']
+            jb,db,vb,gb=screen['RPalm']
+            # The two hands must be subtracted in one common screen space,
+            # even when their perspective depths are very different.
+            w=self.near_hands*(va&vb)*np.minimum(ga,gb)
+            add((ja-jb)*w[:,None,None],(da-db)*w[:,None],self.visual)
+        bias[~self.mask]=0.
+        return reg,bias
 
     def system(self,r,piv,units,x):
         g=self.g
@@ -581,19 +694,27 @@ class MotionFit:
         if not indices: return None
         return np.array(rows),np.array(indices),np.array(targets),np.array(gains)
 
-    def plan(self):
+    def plan(self,progress=None):
         if not self.width: return {}
         x=np.zeros((self.d.n,self.width))
-        reg=self.regularize()
-        feedback=self._skin_constraints() if self.step>=4 else None
+        feedback=self._skin_constraints() if self.step>1 else None
+        speed,accel=12.,58.
+        count=7 if self.step==1 else 5
         # Newton linearisations are internal to a single proposal. Only a
         # complete new Blender evaluation counts as another repair iteration.
-        for inner in range(7 if self.step==1 else 5):
+        for inner in range(count):
+            def report(part):
+                if progress: progress(round(100*(inner+part)/count),100)
+            report(0.)
             p,piv,units=self.geometry(x)
+            report(.25)
             results=_support(p,self.g.lengths,self.g.links,9.,7. if not inner else 3.)
             self._steer(p,results)
             del p
+            report(.5)
             jac,t,rhs,weights=self.system(results,piv,units,x)
+            del results
+            reg,bias=self.regularize(x,piv,units,speed,accel)
             if feedback:
                 fj,ft,fr,fg=feedback
                 t=np.r_[t,ft]
@@ -603,8 +724,9 @@ class MotionFit:
                 rhs=np.r_[rhs,fr][order]
                 weights=np.r_[weights,fg][order]
             if not len(t): break
-            proposed=_fit(jac,t,rhs,reg,x,weights,speed=12.,accel=58.,
-                          trust=1.7+inner*(1. if self.step==1 else 2.))
+            proposed=_fit(jac,t,rhs,reg,x,weights,speed=speed,accel=accel,bias=bias,
+                          trust=1.7+inner*(1. if self.step==1 else 2.),
+                          progress=lambda i,n:report(.75+.25*i/n))
             y=self.constrain(proposed)
             if inner: y=self.constrain(x+.84*(y-x))
             delta=abs(y-x).max()
@@ -620,4 +742,5 @@ class MotionFit:
             value[norm(v)<1.e-7]=prev[norm(v)<1.e-7]
             if norm(value).max()>1.e-6:
                 result[k]=value
+        if progress: progress(100,100)
         return {**self.prior,**result}

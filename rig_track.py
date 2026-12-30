@@ -50,13 +50,17 @@ class RigTrack:
         self.pose[i]=[(rig.matrix_world@b.matrix)[:] for b in controls]
         self.basis[i]=[b.matrix_basis[:] for b in controls]
 
-    def save(self,directory):
+    def save(self,directory,*,prefix=0,weights=True):
         if self.weights is None:
             raise ValueError('缺少变形权重')
-        np.savez_compressed(directory/'Weights.npz',weights=self.weights,rest=self.rest,
-                            bones=self.names,aliases=self.aliases,parents=self.parents,
-                            world=self.world,roles=self.roles,scale=self.obj.scale)
-        np.savez(directory/'Pose.npz',pose=self.pose,basis=self.basis)
+        if weights:
+            np.savez_compressed(directory/'Weights.npz',weights=self.weights,rest=self.rest,
+                                bones=self.names,aliases=self.aliases,parents=self.parents,
+                                world=self.world,roles=self.roles,scale=self.obj.scale)
+        if prefix:
+            np.savez(directory/'Prefix.npz',pose=self.pose[:prefix],basis=self.basis[:prefix])
+        else:
+            np.savez(directory/'Pose.npz',pose=self.pose,basis=self.basis)
 
     def frame_data(self, xyz, faces, weld):
         """Create a two-sample in-memory view without writing a capture directory."""

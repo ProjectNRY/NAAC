@@ -11,6 +11,7 @@ import zlib
 import numpy as np
 from .kinematics import norm,unit
 from .markers import Overlay
+from .guidance import frontal_basis
 
 
 WIDTH,HEIGHT=1536,960
@@ -19,16 +20,7 @@ WIDTH,HEIGHT=1536,960
 def camera(a,b):
     """One horizontal axis, one scale and one centre track for both actions."""
     a.assert_same(b)
-    up=np.array([0.,0.,1.])
-    right=np.array([1.,0.,0.])
-    for region in ('Arm','Thigh','Shoulder'):
-        if 'L'+region in a.tags and 'R'+region in a.tags:
-            vec=a.pivot('L'+region)[0]-a.pivot('R'+region)[0]
-            vec[2]=0.
-            if norm(vec)>1.e-5:
-                right=unit(vec)
-                break
-    basis=np.stack([right,np.cross(up,right),up])
+    basis=frontal_basis(a)
     bounds=[]
     for data in (a,b):
         span=[]

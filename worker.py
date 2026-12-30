@@ -17,13 +17,21 @@ from . import markers
 from .patches import PatchMap
 from .anatomy import records, severity, changed, EDGES
 from .motion import MotionFit, movers
+from .guidance import Screen
 from .priority import summarize
 
 
 def save(path,data):
     tmp=path.with_suffix('.new')
     tmp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding='utf8')
-    tmp.replace(path)
+    # Another process can be reading the old status on Windows.
+    for attempt in range(6):
+        try:
+            tmp.replace(path)
+            break
+        except PermissionError:
+            if attempt==5: raise
+            time.sleep(.01)
 
 
 def load(path):
@@ -34,23 +42,62 @@ def read_series(folder):
     return [{(e['a'],e['b']):e for e in rows} for rows in load(folder/'Pairs.json')]
 
 
-def measure(d,progress,spacing):
-    pm=PatchMap(d,step=spacing)
+def measure(d,progress,spacing,*,stream=False,base=None):
+    # Once available, use the full source track to initialise the joint map.
+    # For an unknown clip start from structural pairs, never the first pose.
+    pm=PatchMap(d,step=spacing,joint_source=base if stream else None,
+                provisional=stream and base is None)
     det=Detector(d.f[0],d.weld,d.region)
+    if stream:
+        # The prefix contains complete rest geometry, weights and enough poses
+        # for provisional joint classification. Read only published mesh rows.
+        d.x=np.load(d.src/'Positions.npy',mmap_mode='r')
+        d.f=np.load(d.src/'Faces.npy',mmap_mode='r')
+        d.n=len(d.x)
     def one(t):
         h=det.contacts(d.x[t],d.f[t])
         patches=pm.measure(t,h,detail=True)
         overlay=markers.extract(d,t,patches)
         return records(pm,t,h,patches),markers.compact(patches),overlay
     rows,patches,marks=[],[],[]
+    waiting=0.
+    ready=0 if stream else d.n
+    finished=not stream
+    stamp=time.monotonic()
     with ThreadPoolExecutor(max_workers=min(6,os.cpu_count() or 1)) as pool:
-        for i,(frame,areas,overlay) in enumerate(pool.map(one,range(d.n)),1):
-            rows.append(frame)
-            patches.append(areas)
-            marks.append(overlay)
-            if i%15==0 or i==d.n: progress('全身复查',i,d.n)
+        while len(rows)<d.n or not finished:
+            if stream and not finished:
+                marker=load(d.src/'Ready.json')
+                count,finished=marker['ready'],marker['finished']
+                if count<ready or count>d.n or (finished and count!=d.n):
+                    raise ValueError('已发布采样范围异常')
+                if count>ready: stamp=time.monotonic()
+                ready=count
+                if not finished and ready==len(rows):
+                    if time.monotonic()-stamp>180:
+                        raise TimeoutError('采样进度长时间未更新')
+                    start=time.perf_counter()
+                    time.sleep(.055)
+                    waiting+=time.perf_counter()-start
+                    continue
+            for frame,areas,overlay in pool.map(one,range(len(rows),ready)):
+                rows.append(frame)
+                patches.append(areas)
+                marks.append(overlay)
+                if len(rows)%15==0 or len(rows)==ready:
+                    progress('全身复查',len(rows),d.n)
+    if stream:
+        # A control may be stationary throughout a clip or start moving due to
+        # a repair. Only publish after checking the complete evaluated pose.
+        full=Sample(d.src)
+        verified=PatchMap(full,step=spacing)
+        if set(verified.joints)!=set(pm.joints):
+            progress('关节活动范围更新，重新复查',0,full.n)
+            rows,patches,full,_,_=measure(full,lambda _,i,n:progress('关节变化，重新复查',i,n),spacing)
+            return rows,patches,full,waiting,True
+        d=full
     markers.write(d.src,marks)
-    return rows,patches
+    return rows,patches,d,waiting,False
 
 def metrics(series,original,motion_start):
     events=[e for g in series[motion_start:] for e in g.values()]
@@ -76,7 +123,7 @@ def metrics(series,original,motion_start):
 
 
 def cost(series,original):
-    # Include transitions. No camera or named animation is part of the score.
+    # Include transitions and off-screen contacts in the physical score.
     total=0.
     for t,g in enumerate(series):
         for k,e in g.items():
@@ -91,24 +138,42 @@ def cost(series,original):
     return total
 
 
-def run(folder,step):
+def run(folder,step,*,stream=False):
     start=time.perf_counter()
     def progress(name,i=0,n=0):
         save(folder/'Worker.json',dict(step=step,phase=name,done=i,total=n))
     progress('读取采样')
     config=load(folder/'Run.json')
     src=folder/str(step)
-    d=Sample(src)
-    base=Sample(folder/'0') if step else d
+    d=Sample(src,prefix=stream)
+    base=Sample(folder/'0') if step else None
+    if base and stream:
+        if (not np.array_equal(base.bones,d.bones) or not np.array_equal(base.f[0],d.f[0])
+                or not np.array_equal(base.region,d.region)):
+            raise ValueError('动作副本的骨架或人体网格与原动作不一致')
+    series,patches,d,waiting,rescanned=measure(d,progress,config['spacing'],stream=stream,base=base)
+    if not step: base=d
     if step: base.assert_same(d)
-    series,patches=measure(d,progress,config['spacing'])
     save(src/'Pairs.json',[list(g.values()) for g in series])
     save(src/'Patches.json',patches)
     original=read_series(folder/'0') if step else series
+    screen=Screen(base)
+    if config.get('camera') and not screen.camera:
+        raise ValueError('未找到原动作的主采样摄像机轨迹')
+    errors=screen.changes(d)
+    projection={}
+    for k,v in errors.items():
+        values=v[config['motion_start']:]
+        values=values[np.isfinite(values)]
+        if len(values):
+            projection[k]=dict(mean=float(values.mean()),peak=float(values.max()),
+                               p95=float(np.percentile(values,95)))
     stats=metrics(series,original,config['motion_start'])
     stats.update(step=step,cost=cost(series,original),samples=d.n,
                  area_bands=summarize(patches,config['motion_start']),
-                 capture_seconds=d.meta['seconds'],scan_seconds=time.perf_counter()-start)
+                 capture_seconds=d.meta['seconds'],scan_seconds=time.perf_counter()-start,
+                 pipelined=stream,waiting_seconds=waiting,rescanned=rescanned,
+                 screen=projection,screen_units='px' if screen.camera else 'mm')
     best=step
     if step:
         history=[load(folder/str(i)/'Metrics.json') for i in range(step)]
@@ -122,7 +187,7 @@ def run(folder,step):
     stats['next']=False
     stats['reason']='达到迭代上限'
     if step<config['iterations']:
-        progress('联合求解骨骼')
+        progress('联合求解骨骼',0,100)
         # Keep the best complete take, but also feed a new regression into
         # the next proposal so an intermediate conflict can be repaired.
         prior={}
@@ -133,8 +198,9 @@ def run(folder,step):
         if step:
             protected[np.asarray(load(src/'Protected.json'),dtype=np.intp)]=True
         stats['protected_frames']=int(protected.sum())
-        fit=MotionFit(d,base,series,config['controls'],prior,step+1,protected=protected)
-        edits=fit.plan()
+        fit=MotionFit(d,base,series,config['controls'],prior,step+1,protected=protected,
+                      fidelity=config.get('fidelity',.35),visual=config.get('visual',1.),screen=screen)
+        edits=fit.plan(lambda i,n:progress('联合求解骨骼',i,n))
         stats['requested']=len(fit.requested)
         save(src/'Requested.json',fit.requested)
         stats['reason']='未发现可继续修复的部位，或受骨骼限制'
@@ -150,6 +216,8 @@ def run(folder,step):
             else:
                 stats['reason']='候选未改变'
     stats['elapsed']=time.perf_counter()-start
+    stats['solve_seconds']=stats['elapsed']-stats['scan_seconds']
+    stats['scan_seconds']-=waiting
     save(src/'Metrics.json',stats)
     progress('本轮完成',d.n,d.n)
 
@@ -163,4 +231,4 @@ if __name__=='__main__':
             save(folder/'Worker.json',dict(step=last,phase=phase,done=done,total=total))
         publish(folder,last,progress=report_progress)
     else:
-        run(folder,int(sys.argv[2]))
+        run(folder,int(sys.argv[2]),stream='stream' in sys.argv[3:])

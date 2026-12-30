@@ -2,7 +2,7 @@
 bl_info = {
     "name": "Character Collision • 人物自碰撞",
     "author": "ProjectNRY",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (4, 3, 0),
     "location": "View3D > Sidebar > Character",
     "description": "MMD 素体自碰撞检测与迭代修复，存档两版动作并生成左右同步的 HTML 穿模回放",
@@ -149,6 +149,11 @@ def register():
     for cls in panel.CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.character_collision=bpy.props.PointerProperty(type=panel.CC_Settings)
+    bpy.types.Scene.character_collision_camera=bpy.props.PointerProperty(
+        name="主采样摄像机",type=bpy.types.Object,
+        poll=lambda scene,obj:obj.type=='CAMERA' and obj.data.type in {'ORTHO','PERSP'} and
+                              scene.objects.get(obj.name)==obj,
+        description="记录原动作逐帧的相机位置、朝向和镜头。留空时按参考姿态的正面计算")
     for cls in (CC_OT_scan_body, CC_PT_body):
         bpy.utils.register_class(cls)
 
@@ -161,5 +166,6 @@ def unregister():
     for cls in (CC_PT_body, CC_OT_scan_body):
         bpy.utils.unregister_class(cls)
     del bpy.types.WindowManager.character_collision
+    del bpy.types.Scene.character_collision_camera
     for cls in reversed(panel.CLASSES):
         bpy.utils.unregister_class(cls)

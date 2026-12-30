@@ -151,7 +151,7 @@ def _winding(points,triangles):
 
 class PatchMap:
     """Generate disjoint cut-seeded components and measure both sides separately."""
-    def __init__(self, data, step=1.35):
+    def __init__(self, data, step=1.35, *, joint_source=None, provisional=False):
         self.d = data
         self.step = float(step)
         self.region = np.where(data.region=='Hip', 'Torso', data.region)
@@ -161,13 +161,13 @@ class PatchMap:
         self.shells = [Shell(np.flatnonzero(self.parts==k),f0,data.x[0])
                        for k in range(len(self.names))]
         self.rest = data.x[0,data.f[0]].mean(1)
-        self.joints = self._joint_table()
+        self.joints = self._joint_table(joint_source,provisional)
         self.adjacent=[np.array([frozenset((a,b)) in self.joints for b in self.names])
                        for a in self.names]
         core()
 
-    def _joint_table(self):
-        d=self.d
+    def _joint_table(self,joint_source=None,provisional=False):
+        d=self.d if joint_source is None else joint_source
         result={}
         # Follow the PMX chain through twist, compensation and helper bones.
         # If the putative hinge cannot be verified, never relax its contacts.
@@ -182,6 +182,10 @@ class PatchMap:
             seen=set()
             while cur>=0 and cur not in seen:
                 if cur in chain:
+                    # A static opening is not evidence that the joint is fixed.
+                    # A streaming scan is provisional until the full track has
+                    # confirmed precisely this set of articulated neighbours.
+                    if provisional: return True
                     local=d.basis[:,i,:3,:3]
                     # Rotation and translation at a deforming joint are both valid.
                     parent=d.parents[i]

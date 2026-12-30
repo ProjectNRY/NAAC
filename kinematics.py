@@ -93,10 +93,10 @@ def control(name):
 
 
 class Sample:
-    def __init__(self, directory):
+    def __init__(self, directory, *, prefix=False):
         self.src = src = Path(directory)
         self.meta = json.loads((src/'Sample.json').read_text(encoding='utf8'))
-        if self.meta.get('status') != 'complete' or self.meta['units'] != 'mm':
+        if self.meta.get('status') not in (('running','complete') if prefix else ('complete',)) or self.meta['units'] != 'mm':
             raise ValueError("需要完整的毫米制人体动态采样")
         self.x = np.load(src/'Positions.npy', mmap_mode='r')
         self.f = np.load(src/'Faces.npy', mmap_mode='r')
@@ -107,8 +107,10 @@ class Sample:
             self.weights, self.roles, self.parents = z['weights'], z['roles'], z['parents']
             self.scale = float(z['scale'])
             self.world, self.rest = z['world'], z['rest']
-        with np.load(src/'Pose.npz') as z:
+        with np.load(src/('Prefix.npz' if prefix else 'Pose.npz')) as z:
             self.pose, self.basis = z['pose'], z['basis']
+        if prefix:
+            self.x,self.f=self.x[:len(self.pose)],self.f[:len(self.pose)]
         self.fps = float(self.meta['fps'])
         self._map_controls()
 

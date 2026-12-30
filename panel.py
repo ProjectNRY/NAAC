@@ -13,6 +13,10 @@ class CC_Settings(bpy.types.PropertyGroup):
         description='0 仅检测。每轮均重新求值并复查全身全部整数帧')
     motion_start: bpy.props.IntProperty(name='正式动作起帧',min=0,default=1,
         description='仅用于分段统计。始终复查从 F0 到场景结束帧的动作')
+    fidelity: bpy.props.FloatProperty(name='累计偏离惩罚',min=0.,max=1.,default=.35,precision=2,
+        description='每轮用同一份原动作衡量累计骨骼偏转与三维位移。0 仅约束本轮增量')
+    visual: bpy.props.FloatProperty(name='投影保真',min=0.,max=3.,default=1.,precision=2,
+        description='尽量保留原动作在镜头中的关节与双手相对位置。0 关闭投影引导，始终检查全身')
     directory: bpy.props.StringProperty(name='报告目录',subtype='DIR_PATH',default='//CharacterCollision',
         description='为每次报告建立单独目录。大文件写入临时目录')
 
@@ -30,7 +34,9 @@ class CC_OT_repair(bpy.types.Operator):
             return {'CANCELLED'}
         output=Path(bpy.path.abspath(path))/datetime.now().strftime('Run_%Y%m%d_%H%M%S_%f')
         try:
-            repair.start(context,output,iterations=opts.iterations,motion_start=opts.motion_start)
+            repair.start(context,output,iterations=opts.iterations,motion_start=opts.motion_start,
+                         camera=context.scene.character_collision_camera,
+                         fidelity=opts.fidelity,visual=opts.visual)
         except Exception as err:
             self.report({'ERROR'},str(err))
             return {'CANCELLED'}
@@ -109,15 +115,28 @@ def draw(layout,context):
     job=repair.current
     if job:
         st=job.state
-        box.label(text=f"第 {job.step} / {job.info['iterations']} 轮　{st['phase']}")
+        solving=st['phase']=='联合求解骨骼'
+        stage=job.step+int(solving)
+        box.label(text=(f"第 {stage} / {job.info['iterations']} 轮" if stage else '原动作')+'　'+st['phase'])
         if st['total']:
             frac=st['done']/st['total']
-            box.progress(factor=frac,type='BAR',text=f"{st['done']} / {st['total']}　{frac:.0%}")
+            prefix='采样 ' if st['phase']=='采样与复查' else ('求解 ' if solving else '')
+            box.progress(factor=frac,type='BAR',text=f"{prefix}{st['done']} / {st['total']}　{frac:.0%}")
+            if st['phase']=='采样与复查':
+                box.progress(factor=job.measured/st['total'],type='BAR',
+                             text=f"复查 {job.measured} / {st['total']}　{job.measured/st['total']:.0%}")
         box.label(text='请暂停编辑和播放，等待复查结束')
         box.operator('character_collision.cancel',icon='CANCEL')
         return
     box.prop(opts,'iterations')
     box.prop(opts,'motion_start')
+    if opts.iterations:
+        box.prop(context.scene,'character_collision_camera',text='主采样摄像机')
+        if not context.scene.character_collision_camera and opts.visual:
+            box.label(text='未绑定时使用 F0 正面正交视图',icon='CAMERA_DATA')
+        row=box.row(align=True)
+        row.prop(opts,'fidelity',text='累计惩罚')
+        row.prop(opts,'visual')
     box.prop(opts,'directory',text='')
     box.operator('character_collision.repair',text='修复动作副本' if opts.iterations else '只扫描全段',
                  icon='ACTION')

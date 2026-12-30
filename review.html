@@ -99,12 +99,13 @@ aside{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidde
 <p id="shortcuts">空格 播放 / 暂停　 ← → 逐帧　 H 红色透视　 滚轮 同步放大　 拖动 平移　 双击 复位</p>
 </div>
 <aside><div id="current"><div class="spread"><h2 id="now">当前帧</h2><span id="clock"></span></div>
-<div id="live"></div><p id="wrist"></p><p id="why"></p></div>
+<div id="live"></div><p id="wrist"></p><p id="projection"></p><p id="why"></p></div>
 <div id="chooser"><div class="spread"><h2>定位复核</h2><span class="zero" id="qty"></span></div>
 <div class="spread"><select id="category" aria-label="选择复核区间">
 <option value="50">原穿入 ≥ 50 cm²</option><option value="100">原穿入 ≥ 100 cm²</option><option value="25">原穿入 ≥ 25 cm²</option><option value="before">修复前所有穿模</option>
 <option value="inside">完全没入</option><option value="left">仍有穿模</option><option value="far">图距大于 2 的残留</option><option value="danger">不足 2 mm 的近距</option>
 <option value="regress">新增或加重</option><option value="mm">最大位移</option><option value="angle">最大骨骼转角</option><option value="accel">位移急变</option>
+<option value="wrists">镜头中腕部偏移</option><option value="pair">双腕相对位置变化</option><option value="palms">双手相对位置变化</option>
 </select><button id="order">按时间排</button></div></div>
 <div id="repeatRow"><label><input id="loop" type="checkbox">循环所选区间</label><span id="range"></span></div>
 <div id="series"></div>
@@ -123,7 +124,7 @@ aside{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidde
 <p class="note">区间行按风险排序，面积比较使用同一代表帧。危险距离为未相交但小于 2 mm，观察区为 2–5 mm。无命中按空值显示。参考姿态、局部折叠及接缝可在单列中查看。</p>
 <h2>动作幅度 · 建议人工复看</h2><div class="tools" id="mode"></div>
 <div class="scroll"><table><thead><tr><th>帧</th><th>最大位移关节</th><th>位移 mm</th><th>控制骨</th><th>转角 °</th><th>位移变化 mm/帧</th><th>二阶差分 mm/帧²</th></tr></thead><tbody id="motion"></tbody></table></div>
-<h2>每轮效果与用时</h2>
+<h2>每轮效果与用时</h2><p class="note" id="guidance"></p>
 <div class="scroll"><table><thead><tr><th>轮次</th><th>相交帧</th><th>危险距离帧</th><th>图距 &gt;2 相交帧</th><th>新增相交帧对</th><th>最大 cm²</th><th>采样 s</th><th>检测 s</th><th>求解及读写 s</th></tr></thead><tbody id="rounds"></tbody></table></div>
 <p class="note">每轮均检查从 F0 到场景末帧的全身求值网格。相交和近距可在同一帧的不同部位同时出现。此报告不判定子帧、衣物厚度、布料勾粘或镜头中的动作自然度。</p>
 </section><script id="media" type="application/json">__FRAMES__</script><script id="data" type="application/json">__DATA__</script>
@@ -136,6 +137,8 @@ for(const [title,read] of [['相交帧',v=>v.cross.frames],['图距 > 2 相交�
  const box=document.createElement('article');box.innerHTML='<span>'+title+'</span><b><small>'+read(A)+' → </small>'+read(B)+'</b>';$('counts').append(box)}
 const pages=JSON.parse($('media').textContent);$('media').remove();$('data').remove();
 const player=$('video'),g=player.getContext('2d',{alpha:false}),P=c.playback;
+$('guidance').textContent='主采样视图 '+(c.camera||'F0 正面正交')+' · 累计惩罚 '+fix(c.fidelity)+' · 投影保真 '+fix(c.visual)+'。回放显示正面全身。采样与检测并行时，用时有重叠。';
+const projectionLink=document.createElement('a');projectionLink.href='Projection.csv';projectionLink.textContent='逐帧投影偏移';$('guidance').append(projectionLink);
 const n=pages.length, fps=P.fps, W=P.width, Ht=P.height, mid=W/2;
 player.width=W;player.height=Ht;
 $('meta').textContent=P.renderer+'   ·   F0–'+(n-1)+'   ·   '+fix(fps,fps%1?2:0)+' fps   ·   '+fix(n/fps,2)+' 秒';
@@ -235,6 +238,8 @@ function present(t){
  }
  if(!rows.length){const cell=liveBody.insertRow().insertCell();cell.colSpan=3;cell.textContent='本帧无重点相交或危险近距'}
  const trace=d.trace[t];
+ const pp=d.screen_delta?.[t];
+ $('projection').textContent=pp?'投影偏移　左腕 '+fix(pp[0],1)+' · 右腕 '+fix(pp[1],1)+' · 双腕相对 '+fix(pp[2],1)+' · 双手相对 '+fix(pp[3],1)+' '+c.projection_unit:'';
  $('wrist').textContent=trace?'腕部位移　左 '+fix(trace[0],1)+' · 右 '+fix(trace[1],1)+' mm':'';
  $('why').textContent=rows.some(e=>e.kind==='contained')?'完全没入，红色填充可透视显示。':rows.some(e=>e.result==='new'||e.result==='worse')?'此帧有新增或加重的接触。':'面积按单片计，! 表示间距不足 2 mm。';
  for(const button of $('series').children){
@@ -326,7 +331,20 @@ function eventAt(e){
 function refreshSeries(first=false){
  const type=$('category').value;
  series=[];
- if(['mm','angle','accel'].includes(type)){
+ if(type==='wrists'||type==='pair'||type==='palms'){
+  const candidates=[];
+  for(let t=c.motion_start;t<n;t++){
+   const [l,r,p,m]=d.screen_delta[t];
+   const score=type==='palms'?m:type==='pair'?p:Math.max(l??0,r??0);
+   if(score>0)candidates.push({first:t,last:t,t,score,
+       name:type==='palms'?'双手相对位置':type==='pair'?'双腕相对位置':l>=r?'左腕投影':'右腕投影',
+       note:fix(score,1)+' '+c.projection_unit});
+  }
+  for(const event of candidates.sort((a,b)=>b.score-a.score)){
+   if(series.every(v=>Math.abs(event.t-v.t)>fps*.4))series.push(event);
+   if(series.length>=12)break;
+  }
+ }else if(['mm','angle','accel'].includes(type)){
   for(const p of d.peaks.filter(p=>p.metric===type)){
    const key=type==='mm'?p.joint:type==='angle'?p.control:p.accel_joint;
    const part=(c.controls[key]||{}).name||key;
@@ -435,10 +453,16 @@ function show(){
 }
 options('tabs',tabs,view,k=>{view=k;show()});
 options('mode',modes,'mm',k=>{const hits=d.peaks.filter(e=>e.metric===k);grid('motion',hits.map(e=>[frame(e.frame),e.joint,fix(e.mm),c.controls[e.control].name,fix(e.angle),fix(e.velocity),fix(e.accel)]));clickRows('motion',hits)});
-grid('rounds',H.map(h=>[[h.step===c.best?'✓ '+h.step:''+h.step,h.step===c.best?'ok':''],h.cross.frames,h.danger.frames,h.far_cross.frames,h.new_cross.pairs,fix(h.largest_cm2),fix(h.capture_seconds),fix(h.scan_seconds),fix(h.elapsed-h.scan_seconds)]));
+grid('rounds',H.map(h=>[[h.step===c.best?'✓ '+h.step:''+h.step,h.step===c.best?'ok':''],h.cross.frames,h.danger.frames,h.far_cross.frames,h.new_cross.pairs,fix(h.largest_cm2),fix(h.capture_seconds),fix(h.scan_seconds),fix(h.solve_seconds??(h.elapsed-h.scan_seconds))]));
 for(const key of ['frame','q','grade','far'])$(key).oninput=show;
 $('clear').onclick=()=>{for(const k of ['frame','q','grade'])$(k).value='';$('far').value='all';show();draw()};
 
 if(!relevant.some((r,t)=>t>=c.motion_start&&r.some(e=>e.before_area>=50)))$('category').value='before';
 prepareChart();refreshSeries(true);
+function seekFragment(){
+ const m=location.hash.match(/^#F(\d+)$/i);
+ if(m)selectRange(clamp(+m[1],0,n-1),clamp(+m[1],0,n-1),+m[1]);
+}
+addEventListener('hashchange',seekFragment);
+seekFragment();
 </script></html>

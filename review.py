@@ -5,6 +5,7 @@ import json
 import numpy as np
 from .anatomy import EDGES,KINDS,LABELS,changed,label,severity
 from .kinematics import Sample,norm,location_delta
+from .guidance import Screen
 from .motion import matrix_vector,movers
 from .priority import write_csv,runs
 from .worker import load,save,read_series
@@ -130,7 +131,8 @@ def _csv(out,rows,intervals,history,frames,peaks,keys):
     write_csv(out/'Iterations.csv','轮次|扫描帧数|实际相交帧|危险距离帧|仅统计图距大于2的相交帧|新增相交帧对|最大单片cm²|采样秒|检测秒|求解及读写秒|最佳轮次',
               ([s['step'],s['samples'],s['cross']['frames'],s['danger']['frames'],s['far_cross']['frames'],
                 s['new_cross']['pairs'],round(s['largest_cm2'],4),round(s['capture_seconds'],3),
-                round(s['scan_seconds'],3),round(s['elapsed']-s['scan_seconds'],3),s['best']] for s in history))
+                round(s['scan_seconds'],3),round(s.get('solve_seconds',s['elapsed']-s['scan_seconds']),3),
+                s['best']] for s in history))
     write_csv(out/'Keys.csv','控制骨|通道|关键帧|上一个原帧|下一个原帧|处理',
               ([k,i,t,lo,hi,'补帧' if kind=='insert' else '原关键帧'] for k,i,t,lo,hi,kind in keys))
     def motion(r):
@@ -160,7 +162,15 @@ def _markdown(info,history,rows,intervals,peaks):
       '| 轮次 | 相交帧 | 危险近距帧 | 图距 >2 相交帧 | 新增穿模帧对 | 最大单片 cm² | 采样 s | 检测 s | 求解及读写 s |',
       '|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
     for s in history:
-        lines.append(f"| {s['step']} | {s['cross']['frames']} | {s['danger']['frames']} | {s['far_cross']['frames']} | {s['new_cross']['pairs']} | {s['largest_cm2']:.2f} | {s['capture_seconds']:.2f} | {s['scan_seconds']:.2f} | {s['elapsed']-s['scan_seconds']:.2f} |")
+        solve=s.get('solve_seconds',s['elapsed']-s['scan_seconds'])
+        lines.append(f"| {s['step']} | {s['cross']['frames']} | {s['danger']['frames']} | {s['far_cross']['frames']} | {s['new_cross']['pairs']} | {s['largest_cm2']:.2f} | {s['capture_seconds']:.2f} | {s['scan_seconds']:.2f} | {solve:.2f} |")
+    if any(s.get('pipelined') for s in history):
+        lines+=['','采样与检测并行，表中耗时有重叠。检测时间已扣除等待新帧的时长。每行的求解耗时用于生成下一轮候选。']
+    if 'visual' in info:
+        view=info.get('camera') or 'F0 正面正交'
+        lines+=['',f"主采样视图为 `{view}`。累计偏离惩罚 {info['fidelity']:.2f}，投影保真 {info['visual']:.2f}。"
+                '画面按原动作逐帧投影，保持双手关系的权重随手间距与手部尺度变化。回放固定为正面全身视图。',
+                '',f"[逐帧投影偏移](Projection.csv) 以 {end['screen_units']} 计。HandPair 为左右腕向量的变化量，PalmPair 为两手指骨中心连线的变化量。无指骨时取手部网格中心，镜头后方留空。"]
     lines+=['',f"从准备到恢复原动作共 {info['wall_seconds']:.1f} 秒，含后台启动、关键帧写入和通信，不含整理报告。停止原因「{history[-1]['reason']}」。",
             '',f"重点接触按帧和部位组合计数。已达标 {summary['resolved']}，尝试后仍有风险 {summary['residual']}，无可用控制骨 {summary['blocked']}，尚未尝试 {summary['untried']}。",
             '',f"原穿模中有 {flow['cross_to_danger']} 组已分离但不足 2 mm。新出现 {flow['new_danger']} 组危险近距，原有近距仍未达标 {flow['danger_to_danger']} 组。观察区 {end['watch']['pairs']} 组，不计入待修。",
@@ -252,6 +262,19 @@ def publish(folder,last,*,progress=None):
         blocked=sum(r['state']=='blocked' for r in main))
     intervals=_intervals(rows)
     frames,peaks=_motion(base,fit,info)
+    screen=Screen(base)
+    if screen.camera:
+        np.savez_compressed(out/'ProjectionCamera.npz',matrices=screen.m,near=screen.near)
+    errors=screen.changes(fit)
+    unit='px' if screen.camera else 'mm'
+    def projected(t,k):
+        x=errors[k][t] if k in errors else np.nan
+        return round(float(x),4) if np.isfinite(x) else None
+    write_csv(out/'Projection.csv','帧'+''.join('|'+k+' '+unit for k in errors),
+              ([t,*(projected(t,k) for k in errors)] for t in range(base.n)))
+    info['projection_unit']=unit
+    for event in frames:
+        event['projection']={k:projected(event['frame'],k) for k in errors}
     if 'fingers' in info:
         info['fingers']['max_wrist_deg']={s:max((r['per_control_deg'].get(s+'Hand',0.) for r in frames),default=0.) for s in 'LR'}
     if (folder/str(best)/'Protected.json').is_file():
@@ -263,10 +286,11 @@ def publish(folder,last,*,progress=None):
     plot=[[max((v['area']*.01 for v in frame.values() if v['policy']=='strict'),default=0.)
            for frame in pair] for pair in zip(original,final)]
     vectors={e['frame']:f"{e['joint']} 位移 {e['mm']:.1f} mm　{e['control']} 转角 {e['angle']:.1f}°" for e in frames}
-    data=dict(format='character-collision-4',config=info,history=history,graph=EDGES,
+    data=dict(format='character-collision-5',config=info,history=history,graph=EDGES,
               intervals=intervals,peaks=peaks,rows=by_frame,plot=plot,vectors=vectors,
               kinds=KINDS,outcome=OUTCOME,groups=GROUP,policies=POLICY)
     data['trace']=[[e['per_joint_mm'].get(s+'Hand') for s in 'LR'] for e in frames]
+    data['screen_delta']=[[projected(t,k) for k in ('LHand','RHand','HandPair','PalmPair')] for t in range(base.n)]
     save(out/'Report.json',data)
     save(out/'Motion.json',frames)
     # Store exact original and final measurements, including each connected

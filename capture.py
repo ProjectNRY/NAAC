@@ -10,7 +10,8 @@ from .mmd_surface import BodySurface, seam_ids
 from .contact import Detector
 
 
-def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, on_finish=None):
+def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, on_finish=None,
+            camera=None, stream=None):
     import bpy
     scene, project = context.scene, bpy.data.filepath
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
@@ -61,11 +62,16 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
         triangles = np.lib.format.open_memmap(out/'Faces.npy', mode='w+', dtype=np.int32,
                                               shape=(end+1, *obj.faces.shape))
         xyz[0], triangles[0] = obj.xyz, obj.faces
-        track = None
+        track = camera_track = None
         if end:
             from .rig_track import RigTrack
             track = RigTrack(obj,context.evaluated_depsgraph_get(),end+1,include_weights=True)
             meta['control_track'] = True
+            if camera is not None:
+                from .guidance import CameraTrack
+                camera_track=CameraTrack(camera,scene,obj.scale,end+1)
+                camera_track.record(0,context.evaluated_depsgraph_get())
+        prefix=0
         cursor = 1
     except Exception:
         status('failed', error=traceback.format_exc())
@@ -73,7 +79,7 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
         raise
 
     def tick():
-        nonlocal cursor
+        nonlocal cursor,prefix
         try:
             if bpy.data.filepath != project or bpy.context.scene != scene:
                 raise RuntimeError('采样时切换了场景')
@@ -87,7 +93,13 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
                 graph = bpy.context.evaluated_depsgraph_get()
                 xyz[cursor], triangles[cursor] = obj.read(graph)
                 track.record(cursor,graph)
+                if camera_track:
+                    camera_track.record(cursor,graph)
                 cursor += 1
+            if stream and not prefix and 90<=cursor<=end:
+                prefix=cursor
+                track.save(out,prefix=prefix)
+                stream(cursor)
             if progress:
                 progress(cursor,end+1)
             if cursor <= end:
@@ -95,7 +107,9 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
             xyz.flush()
             triangles.flush()
             if track:
-                track.save(out)
+                track.save(out,weights=not prefix)
+            if camera_track:
+                camera_track.save(out)
             status('complete', seconds=time.perf_counter()-t0, samples=cursor)
         except Exception:
             status('failed', error=traceback.format_exc(), samples=cursor)

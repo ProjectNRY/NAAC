@@ -27,7 +27,8 @@ def _refresh():
                 area.tag_redraw()
 
 
-def start(context,directory,iterations=5,motion_start=1,*,cache_root=None,spacing=1.35):
+def start(context,directory,iterations=3,motion_start=1,*,cache_root=None,spacing=1.35,
+          camera=None,fidelity=.35,visual=1.):
     global current,last
     if current is not None: raise RuntimeError('已有动作任务正在运行')
     if context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
@@ -39,7 +40,11 @@ def start(context,directory,iterations=5,motion_start=1,*,cache_root=None,spacin
     directory=Path(directory).resolve()
     if directory.exists() and any(directory.iterdir()):
         raise ValueError('请为本次报告使用空目录')
-    job=Session(context,directory,iterations,motion_start,cache_root,spacing)
+    if camera is not None and (camera.type!='CAMERA' or camera.data.type not in ('PERSP','ORTHO')
+                               or context.scene.objects.get(camera.name)!=camera):
+        raise ValueError('请指定本场景的透视或正交摄像机')
+    if not (0.<=fidelity<=1. and 0.<=visual<=3.): raise ValueError('请检查动作保真参数')
+    job=Session(context,directory,iterations,motion_start,cache_root,spacing,camera,fidelity,visual)
     current=job
     last=None
     try:
@@ -51,7 +56,7 @@ def start(context,directory,iterations=5,motion_start=1,*,cache_root=None,spacin
 
 
 class Session:
-    def __init__(self,context,dest,iterations,motion_start,cache_root,spacing):
+    def __init__(self,context,dest,iterations,motion_start,cache_root,spacing,camera,fidelity,visual):
         self.started=time.perf_counter()
         self.scene=context.scene
         self.project=bpy.data.filepath
@@ -65,6 +70,7 @@ class Session:
             raise ValueError('请先退出 NLA 微调并使用完整权重的替换动作')
         if not self.rig.is_editable: raise ValueError('主骨架未本地化或没有可写的库覆盖')
         self.orig=ad.action
+        self.camera=camera
         self.slot=ad.action_slot.identifier if getattr(ad,'action_slot',None) else ''
         self.end=self.scene.frame_end
         controls,skipped=describe(self.rig,self.orig,self.slot,self.end)
@@ -79,6 +85,7 @@ class Session:
                        motion_start=motion_start,end=self.end,output=str(dest),
                        fps=self.scene.render.fps/self.scene.render.fps_base,
                        controls=controls,skipped=skipped,spacing=spacing,
+                       camera=camera.name if camera else None,fidelity=fidelity,visual=visual,
                        created=datetime.now().isoformat(timespec='seconds'))
         save(self.work/'Run.json',self.info)
         self.preview=self.best=None
@@ -99,6 +106,7 @@ class Session:
         self.state=dict(step=self.step,maximum=self.info['iterations'],phase=phase,
                         done=done,total=total,best=self.best_index,work=str(self.work),
                         output=str(self.output),seconds=round(now-self.started,2))
+        if phase=='采样与复查': self.state['scanned']=self.measured
         save(self.work/'Status.json',self.state)
         _refresh()
 
@@ -118,11 +126,37 @@ class Session:
 
     def begin_scan(self):
         self.guard()
+        self.streaming=False
+        self.published=0
+        self.measured=0
         self.update('采样动作副本' if self.step else '采样原动作',0,self.end+1)
         self.capture_active=True
         capture(bpy.context,self.work/str(self.step),self.end,rig=self.rig,guard=self.guard,
-                progress=lambda i,n:self.update('采样动作副本' if self.step else '采样原动作',i,n),
-                on_finish=self.captured)
+                progress=self.capture_progress,stream=self.begin_stream,
+                camera=None if self.step else self.camera,on_finish=self.captured)
+
+    def publish(self,i,finished=False):
+        save(self.work/str(self.step)/'Ready.json',dict(ready=i,finished=finished))
+        self.published=i
+
+    def begin_stream(self,i):
+        self.publish(i)
+        self.spawn(False,stream=True)
+        self.streaming=True
+
+    def capture_progress(self,i,n):
+        if not self.streaming:
+            self.update('采样动作副本' if self.step else '采样原动作',i,n)
+            return
+        if self.process.poll() is not None:
+            raise RuntimeError('并行检测异常退出，见 '+str(self.work/'Worker.log'))
+        if i-self.published>=10: self.publish(i)
+        marker=self.work/'Worker.json'
+        if marker.is_file():
+            status=load(marker)
+            if status['step']==self.step and status['phase']=='全身复查':
+                self.measured=status['done']
+        self.update('采样与复查',i,n)
 
     def restore(self):
         if self.preview is not None and bpy.context.scene==self.scene and bpy.data.filepath==self.project:
@@ -139,7 +173,10 @@ class Session:
             if self.preview and fingerprint(self.preview,self.slot)!=self.candidate_hash:
                 raise RuntimeError('采样时副本被编辑，已停止')
             self.restore()
-            self.spawn(False)
+            if self.streaming:
+                self.publish(self.end+1,finished=True)
+            else:
+                self.spawn(False)
             bpy.app.timers.register(self.poll,first_interval=.3)
         except Exception:
             self.finish(traceback.format_exc())
@@ -185,7 +222,7 @@ class Session:
             self.finish(traceback.format_exc())
 
 
-    def spawn(self,report):
+    def spawn(self,report,*,stream=False):
         self.reporting=report
         self.update('整理复核报告' if report else '启动全身复查')
         python=Path(sys.prefix)/('bin/python.exe' if sys.platform=='win32' else 'bin/python3')
@@ -193,6 +230,7 @@ class Session:
         args=[str(python),'-I','-B','-u',str(Path(__file__).with_name('worker.py')),str(self.work)]
         if report: args.append('report')
         args.append(str(self.step))
+        if stream: args.append('stream')
         with (self.work/'Worker.log').open('ab') as output:
             self.process=subprocess.Popen(args,stdout=output,stderr=subprocess.STDOUT,
                                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -213,7 +251,7 @@ class Session:
             if sub.resolve()!=sub: continue
             for name in ('Faces.npy','Positions.npy','Pose.npz','Weights.npz','Surface.npz',
                          'Pairs.json','Patches.json','Requested.json','Keys.json','Regressions.json','Edits.npz',
-                         'Overlay.npz','Protected.json'):
+                         'Overlay.npz','Protected.json','Prefix.npz','Ready.json','Guidance.npz'):
                 p=sub/name
                 if p.resolve()!=p: continue
                 try:
@@ -256,7 +294,7 @@ class Session:
             self.guard()
             if not stats['next']:
                 if self.best is not None:
-                    self.best.name='CollisionRepair'
+                    self.best.name='CollisionRepair' if 'CollisionRepair' not in bpy.data.actions else 'CollisionGuided'
                     self.best.use_fake_user=True
                 self.begin_review()
                 return None
