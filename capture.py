@@ -27,6 +27,8 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
             raise RuntimeError(f"上次采样尚未结束，请检查 {marker}")
     original = (scene.frame_current, scene.frame_subframe)
     t0 = time.perf_counter()
+    timings=dict(evaluate=0.,mesh=0.,pose_camera=0.,between_ticks=0.)
+    yielded=None
     meta = dict(format='character-collision-v1', status='running', source=project, start=0, end=end,
                 fps=scene.render.fps/scene.render.fps_base, units='mm')
     def status(state, **extra):
@@ -79,8 +81,10 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
         raise
 
     def tick():
-        nonlocal cursor,prefix
+        nonlocal cursor,prefix,yielded
         try:
+            if yielded is not None:
+                timings['between_ticks']+=time.perf_counter()-yielded
             if bpy.data.filepath != project or bpy.context.scene != scene:
                 raise RuntimeError('采样时切换了场景')
             if bpy.context.mode != 'OBJECT' or (bpy.context.screen and bpy.context.screen.is_animation_playing):
@@ -89,12 +93,18 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
                 guard(cursor-1)
             until = time.perf_counter()+.16
             while cursor <= end and time.perf_counter() < until:
+                begin=time.perf_counter()
                 scene.frame_set(cursor)
                 graph = bpy.context.evaluated_depsgraph_get()
+                evaluated=time.perf_counter()
                 xyz[cursor], triangles[cursor] = obj.read(graph)
+                measured=time.perf_counter()
                 track.record(cursor,graph)
                 if camera_track:
                     camera_track.record(cursor,graph)
+                timings['evaluate']+=evaluated-begin
+                timings['mesh']+=measured-evaluated
+                timings['pose_camera']+=time.perf_counter()-measured
                 cursor += 1
             if stream and not prefix and 90<=cursor<=end:
                 prefix=cursor
@@ -103,6 +113,7 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
             if progress:
                 progress(cursor,end+1)
             if cursor <= end:
+                yielded=time.perf_counter()
                 return .015
             xyz.flush()
             triangles.flush()
@@ -110,7 +121,7 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
                 track.save(out,weights=not prefix)
             if camera_track:
                 camera_track.save(out)
-            status('complete', seconds=time.perf_counter()-t0, samples=cursor)
+            status('complete', seconds=time.perf_counter()-t0, samples=cursor,timings=timings)
         except Exception:
             status('failed', error=traceback.format_exc(), samples=cursor)
             restore()

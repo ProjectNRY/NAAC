@@ -29,7 +29,7 @@ def _support(x, lengths, pairs, radius, memory):
     return out
 
 
-def _temporal(h, b, speed=5., accel=22.):
+def _temporal(h, b, speed=5., accel=22.,free=None):
     """Banded normal equations with L2 costs on changes in velocity/acceleration."""
 
     n, p = b.shape
@@ -41,6 +41,13 @@ def _temporal(h, b, speed=5., accel=22.):
         for j, v in enumerate(u):
             for k in range(j+1):
                 buff[(j-k)*p,k*p:(n-row+k)*p] += weight*v*u[k]
+    if free is not None:
+        # Fixed channel rows have zero RHS and zero spatial Jacobian.
+        # Remove only the temporal couplings to them, retaining the diagonal
+        # cost at each adjacent free frame so the edit fades into the source.
+        for gap in (1,2):
+            if n>gap:
+                buff[gap*p,:(n-gap)*p]*=(free[:-gap]&free[gap:]).ravel()
     buff[0,:p] += 1.e7
     result=np.array(b,dtype='f8',order='C',copy=True)
     band=np.ascontiguousarray(buff.T)
@@ -57,7 +64,7 @@ def _temporal(h, b, speed=5., accel=22.):
 
 
 def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45,
-         *,bias=None,progress=None):
+         *,bias=None,progress=None,free=None):
     """Active-set least squares; upper bounds are applied in pose space."""
     n,p = prev.shape
     linear = jac/np.maximum(norm(jac)[:,None]*.016+1.15,1.e-6)
@@ -78,7 +85,8 @@ def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45,
             blocks=np.r_[0,1+np.flatnonzero(np.diff(f))]
             e[f[blocks]] += np.add.reduceat(a[:,:,None]*a[:,None,:],blocks,axis=0)
             v[f[blocks]] += np.add.reduceat(a*b[:,None],blocks,axis=0)
-        xn = _temporal(e,v,speed,accel)
+        if free is not None: v[~free]=0.
+        xn = _temporal(e,v,speed,accel,free)
         if np.max(abs(xn-x))<1.e-4:
             x=xn
             break
@@ -264,6 +272,8 @@ class Parts:
         self.pairkey=[tuple(sorted((self.region[i],self.region[j]))) for i,j in pairs]
 
 
+MAX_FLEX=np.deg2rad(148.)
+
 # Degrees per normalized parameter and maximum angular excursion from source.
 # IK parameters instead use a world-space displacement in millimetres.
 SCALES={'Shoulder':(4.,3.,4.),'Arm':(12.,13.,12.),'Fore':(12.,2.,3.),'Hand':(10.,10.,10.),
@@ -275,7 +285,7 @@ LIMITS={'Shoulder':10.,'Arm':26.,'Fore':22.,'Hand':19.,
 class MotionFit:
     """Each outer pass starts from the last *evaluated* skin and its poses."""
     def __init__(self,d,base,records,available,prior,step,*,protected=None,
-                 fidelity=.35,visual=1.,screen=None):
+                 fidelity=.35,visual=1.,screen=None,previous_risks=None):
         self.d,self.base,self.step=d,base,step
         self.fidelity,self.visual=fidelity,visual
         self.screen=screen if screen is not None else Screen(base)
@@ -288,19 +298,38 @@ class MotionFit:
         enabled={k for k in available if k in d.tags}
         required=set()
         self.eligible={k:np.zeros(d.n,bool) for k in g.nodes}
+        settled={k:np.zeros(d.n,bool) for k in g.nodes}
         self.requested=[]
+        self.deferred=[]
         self.weights={}
         for t,contacts in enumerate(records):
+            if previous_risks is not None:
+                for pair in previous_risks[t]:
+                    e=contacts.get(pair)
+                    if e and e['grade'] in ('crossing','danger'): continue
+                    a,b=(CHAINS.get(k) for k in pair)
+                    if a==b: continue
+                    for chain in (a,b):
+                        if chain in settled: settled[chain][t]=True
             for pair,e in contacts.items():
                 if e['priority']<=0: continue
                 keys=movers(e,enabled)
                 if not keys: continue
+                a,b=(CHAINS.get(k) for k in pair)
+                # A single endpoint cannot independently translate the two
+                # segments of its own hinge. Prefer an inter-chain separation
+                # already achieved at this frame to re-bending that hinge.
+                if (a in settled and a==b and e['distance']==1 and settled[a][t] and
+                        len(keys)==1 and keys[0].endswith('IK')):
+                    self.deferred.append((t,*pair))
+                    continue
                 self.requested.append((t,*pair))
                 for chain in g.nodes:
                     if any(k in controls_for(chain) for k in keys):
                         required.add(chain)
                         self.eligible[chain][t]=True
                 self.weights.setdefault(pair,np.zeros(d.n))[t]=e['priority']
+        self.needed={chain:mask.copy() for chain,mask in self.eligible.items()}
         for k,mask in self.eligible.items():
             self.eligible[k]=_width(mask,3)
             self.eligible[k][0]=False
@@ -343,6 +372,7 @@ class MotionFit:
             self.units[k]=(np.broadcast_to(np.eye(3),(d.n,3,3)) if is_ik else d.orientation(k))*scale
             self.reach[k]=np.array([can_move(k,p) for p in g.region])
             self.motion_mask[k]=_width(self.eligible[chain],12 if step==1 else 7)
+            self.motion_mask[k]&=~(settled[chain]&~self.needed[chain])
             self.motion_mask[k][0]=False
             self.strength[k]=self.reach[k].astype(float)
             if is_ik:
@@ -478,7 +508,7 @@ class MotionFit:
                     orig=rv[:,axis]*sign
                     value=orig+sign*(prev[:,axis]+u[:,axis])
                     u[:,axis]=sign*(np.clip(value,np.minimum(0.,orig),
-                        np.maximum(np.deg2rad(148.),orig))-orig)-prev[:,axis]
+                        np.maximum(MAX_FLEX,orig))-orig)-prev[:,axis]
                 if self.step>1:
                     # Re-linearise on the current pose. Limit the accumulated
                     # rotation in source space, not the sum of Euler angles.
@@ -489,7 +519,71 @@ class MotionFit:
                     u=bound(u,self.limit[k])
             u[~self.motion_mask[k]]=0.
             out[:,sl]=u/self.scale[k]
-        return out
+        return self._flex(x,out)
+
+    def _gesture_error(self,x):
+        """Screen residuals of the wrists, palms and their shared gesture."""
+        errors=[]
+        palms={}
+        visible=np.ones(self.d.n,bool)
+        for s in 'LR':
+            if s+'Palm' not in self.landmarks: continue
+            frame=np.broadcast_to(np.eye(3),(self.d.n,3,3))
+            offset=np.zeros((self.d.n,3))
+            for k in controls_for(s+'Arm'):
+                if k not in self.slices: continue
+                p=mul(frame,self.pivots[k])+offset
+                inc=turn(mul(frame@self.units[k],x[:,self.slices[k]]))
+                offset=mul(inc,offset-p)+p
+                frame=inc@frame
+            for end in ('Hand','Palm'):
+                name=s+end
+                if name not in self.landmarks: continue
+                _,cur,ref,size=self.landmarks[name]
+                point=mul(frame,cur)+offset
+                diff,_,valid=self.screen.difference(ref,point)
+                visible &= valid
+                errors.append(diff/size)
+                if end=='Palm': palms[s]=diff
+        if self.near_hands is not None and len(palms)==2:
+            errors.append((palms['L']-palms['R'])*self.near_hands[:,None])
+        return np.concatenate(errors,axis=1),visible
+
+    def _flex(self,x,capped):
+        """Use additional demonstrated elbow flexion only to recover the gesture.
+
+        The cap still applies to swing and twist. Only the animated hinge axis
+        can exceed that budget, without exceeding observed or anatomical bounds.
+        Estimate the best fraction along that extra degree of freedom jointly
+        for both arms, instead of flipping between two endpoint solutions.
+        """
+        if not self.visual or not self.gesture: return capped
+        trial=capped.copy()
+        changed=np.zeros(len(x),bool)
+        for k,(rv,axis,sign) in self.hinges.items():
+            if not k.endswith('Fore') or k[0]+'Palm' not in self.gesture: continue
+            sl=self.slices[k]
+            src=rv[:,axis]*sign
+            prev=turn(self.prior.get(k,np.zeros_like(rv)))
+            total=matrix_vector(prev@turn(x[:,sl]*self.scale[k]))
+            safe=matrix_vector(prev@turn(capped[:,sl]*self.scale[k]))
+            lo=np.minimum(src,max(0.,src.min()))
+            hi=np.maximum(src,min(src.max(),MAX_FLEX))
+            bend=sign*(np.clip(src+total[:,axis]*sign,lo,hi)-src)
+            use=(bend*safe[:,axis]>safe[:,axis]**2)&self.motion_mask[k]
+            use&=norm(total)>self.limit[k]
+            if not use.any(): continue
+            safe[use,axis]=bend[use]
+            increment=matrix_vector(prev[use].transpose(0,2,1)@turn(safe[use]))
+            trial[use,sl]=increment/self.scale[k]
+            changed|=use
+        if not changed.any(): return capped
+        before,ok0=self._gesture_error(capped)
+        after,ok1=self._gesture_error(trial)
+        delta=after-before
+        amount=np.clip(-np.sum(before*delta,axis=1)/np.maximum(np.sum(delta**2,axis=1),1.e-12),0.,1.)
+        amount[~(changed&ok0&ok1)]=0.
+        return capped+(trial-capped)*amount[:,None]
 
     @staticmethod
     def ik_strength(part):
@@ -506,6 +600,8 @@ class MotionFit:
             self.mask[:,sl]=self.motion_mask[k][:,None]
             if k in self.prior:
                 self.prior_units[:,sl]=self.prior[k]/self.scale[k]
+        self.preserve={chain:self.motion_mask[next(k for k in self.keys if self.chain[k]==chain)]
+                       for chain in self.active}
         for side in 'LR':
             for start,middle,end in [('Arm','Fore','Hand'),('Thigh','Shin','Foot')]:
                 root,mid,tip=(side+suffix for suffix in (start,middle,end))
@@ -601,6 +697,10 @@ class MotionFit:
             w=self.near_hands*(va&vb)*np.minimum(ga,gb)
             add((ja-jb)*w[:,None,None],(da-db)*w[:,None],self.visual)
         bias[~self.mask]=0.
+        for k,sl in self.slices.items():
+            # Padding is available for smoothing, but must not independently
+            # attract a resolved pose back through the original obstruction.
+            bias[~self.needed[self.chain[k]],sl]=0.
         return reg,bias
 
     def system(self,r,piv,units,x):
@@ -610,10 +710,18 @@ class MotionFit:
         ii,kk=np.where(visible)
         ids=g.links[kk]
         active=np.zeros(len(ii),bool)
+        near_edit=np.zeros(len(ii),bool)
         for a in (0,1):
             for c in self.active:
-                active |= np.isin(ids[:,a],np.flatnonzero(np.array(g.chains)==c)) & self.eligible[c][ii]
-        ii,kk,ids=ii[active],kk[active],ids[active]
+                related=np.isin(ids[:,a],np.flatnonzero(np.array(g.chains)==c))
+                active |= related & self.eligible[c][ii]
+                near_edit |= related & self.preserve[c][ii]
+        # Smoothing and cumulative pullback extend outside the contact run.
+        # Protect previously clear neighbours there without opening new gaps
+        # in joints whose original supports overlap.
+        if not hasattr(self,'start_gaps'): self.start_gaps=r[:,:,0].copy()
+        guard=~active[near_edit]
+        ii,kk,ids=ii[near_edit],kk[near_edit],ids[near_edit]
         row=r[ii,kk]
         n=row[:,1:4]
         jac=np.zeros((len(ii),self.width))
@@ -648,6 +756,8 @@ class MotionFit:
             if self.step>1:
                 weight[mask]*=np.where(pressure>0.,1.8,1.)
                 target[mask]+=np.where(pressure>0.,.4,0.)
+        gap0=self.start_gaps[ii[guard],kk[guard]]
+        target[guard]=np.minimum(target[guard],np.where(gap0<-1.e4,self.target,gap0))
         rhs=target-row[:,0]+np.einsum('ij,ij->i',jac,x[ii])
         keep=norm(jac)>1.e-6
         return jac[keep],ii[keep],rhs[keep],weight[keep]
@@ -664,7 +774,7 @@ class MotionFit:
         gains=[]
         for t,contacts in enumerate(self.records):
             for e in contacts.values():
-                if not e['priority'] or 'direction' not in e: continue
+                if 'direction' not in e: continue
                 if e['kind']=='contained' or e['policy']!='strict': continue
                 axis=np.asarray(e['direction'])
                 loc=np.asarray(e['center'])
@@ -681,11 +791,20 @@ class MotionFit:
                 near=e['grade']=='danger'
                 axilla=e['kind']=='axilla'
                 target=2.65-e['gap'] if near else 2.6+e['depth']
-                if axilla:
+                if e['grade']=='watch':
+                    # Unilateral bound: retaining the present gap costs zero.
+                    # A previously safe contact must still have 2 mm to spare.
+                    target=2.-e['gap']
+                    gain=1.65
+                elif axilla:
                     target=min(5.5,target)
                     gain=.64 if near else 1.12
                 else:
-                    target=min(16.,target)
+                    # Do not truncate measured penetration between independent
+                    # regions to the small correction budget of a shared joint.
+                    # The angular and IK bounds still apply to the entire edit.
+                    if e['kind']!='independent':
+                        target=min(16.,target)
                     gain=1.65 if near else 2.1
                 indices.append(t)
                 rows.append(row)
@@ -724,7 +843,7 @@ class MotionFit:
                 rhs=np.r_[rhs,fr][order]
                 weights=np.r_[weights,fg][order]
             if not len(t): break
-            proposed=_fit(jac,t,rhs,reg,x,weights,speed=speed,accel=accel,bias=bias,
+            proposed=_fit(jac,t,rhs,reg,x,weights,speed=speed,accel=accel,bias=bias,free=self.mask,
                           trust=1.7+inner*(1. if self.step==1 else 2.),
                           progress=lambda i,n:report(.75+.25*i/n))
             y=self.constrain(proposed)

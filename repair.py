@@ -86,6 +86,7 @@ class Session:
                        fps=self.scene.render.fps/self.scene.render.fps_base,
                        controls=controls,skipped=skipped,spacing=spacing,
                        camera=camera.name if camera else None,fidelity=fidelity,visual=visual,
+                       adaptive_flex=bool(visual),
                        created=datetime.now().isoformat(timespec='seconds'))
         save(self.work/'Run.json',self.info)
         self.preview=self.best=None
@@ -151,11 +152,9 @@ class Session:
         if self.process.poll() is not None:
             raise RuntimeError('并行检测异常退出，见 '+str(self.work/'Worker.log'))
         if i-self.published>=10: self.publish(i)
-        marker=self.work/'Worker.json'
-        if marker.is_file():
-            status=load(marker)
-            if status['step']==self.step and status['phase']=='全身复查':
-                self.measured=status['done']
+        status=load(self.work/'Worker.json',optional=True)
+        if status and status['step']==self.step and status['phase']=='全身复查':
+            self.measured=status['done']
         self.update('采样与复查',i,n)
 
     def restore(self):
@@ -251,7 +250,8 @@ class Session:
             if sub.resolve()!=sub: continue
             for name in ('Faces.npy','Positions.npy','Pose.npz','Weights.npz','Surface.npz',
                          'Pairs.json','Patches.json','Requested.json','Keys.json','Regressions.json','Edits.npz',
-                         'Overlay.npz','Protected.json','Prefix.npz','Ready.json','Guidance.npz'):
+                         'Overlay.npz','Protected.json','Prefix.npz','Ready.json','Guidance.npz',
+                         'Deferred.json'):
                 p=sub/name
                 if p.resolve()!=p: continue
                 try:
@@ -272,11 +272,9 @@ class Session:
             if self.cancel: raise RuntimeError('任务已取消')
             code=self.process.poll()
             if code is None:
-                marker=self.work/'Worker.json'
-                if marker.exists():
-                    info=load(marker)
-                    if info['step']==self.step and (not self.reporting or info['phase']!='本轮完成'):
-                        self.update(info['phase'],info['done'],info['total'])
+                info=load(self.work/'Worker.json',optional=True)
+                if info and info['step']==self.step and (not self.reporting or info['phase']!='本轮完成'):
+                    self.update(info['phase'],info['done'],info['total'])
                 return .35
             self.process=None
             if code: raise RuntimeError('后台处理失败，请查看 '+str(self.work/'Worker.log'))
@@ -294,7 +292,7 @@ class Session:
             self.guard()
             if not stats['next']:
                 if self.best is not None:
-                    self.best.name='CollisionRepair' if 'CollisionRepair' not in bpy.data.actions else 'CollisionGuided'
+                    self.best.name='CollisionGesture' if self.info['adaptive_flex'] else 'CollisionRepair'
                     self.best.use_fake_user=True
                 self.begin_review()
                 return None

@@ -6,7 +6,7 @@ import numpy as np
 from .anatomy import EDGES,KINDS,LABELS,changed,label,severity
 from .kinematics import Sample,norm,location_delta
 from .guidance import Screen
-from .motion import matrix_vector,movers
+from .motion import matrix_vector,movers,LIMITS
 from .priority import write_csv,runs
 from .worker import load,save,read_series
 
@@ -166,6 +166,10 @@ def _markdown(info,history,rows,intervals,peaks):
         lines.append(f"| {s['step']} | {s['cross']['frames']} | {s['danger']['frames']} | {s['far_cross']['frames']} | {s['new_cross']['pairs']} | {s['largest_cm2']:.2f} | {s['capture_seconds']:.2f} | {s['scan_seconds']:.2f} | {solve:.2f} |")
     if any(s.get('pipelined') for s in history):
         lines+=['','采样与检测并行，表中耗时有重叠。检测时间已扣除等待新帧的时长。每行的求解耗时用于生成下一轮候选。']
+    if any(s.get('capture_detail') for s in history):
+        lines+=['','[采样分项耗时](Timing.csv) 区分 Blender 切帧与求值、读取网格、骨骼与镜头、计时器之间的等待。其余采样用时包括起始检查、磁盘写入与回调开销。']
+    if info.get('deferred_ik'):
+        lines+=['',f"为保留已分开的跨部位接触，共 {info['deferred_ik']} 次暂缓仅能由同一个末端 IK 控制的相邻关节修正。见 [暂缓明细](Deferred.csv)。"]
     if 'visual' in info:
         view=info.get('camera') or 'F0 正面正交'
         lines+=['',f"主采样视图为 `{view}`。累计偏离惩罚 {info['fidelity']:.2f}，投影保真 {info['visual']:.2f}。"
@@ -201,6 +205,11 @@ def _markdown(info,history,rows,intervals,peaks):
         lines+=['','## 手指与手腕','',
                 f"识别 {hand['controls']} 根手指骨，共 {hand['curves']} 条曲线、{hand['keys']:,} 个关键帧。原动作和保留动作的手指关键帧与左右手柄{'一致' if hand['unchanged'] else '不一致'}。",
                 f"整段手腕相对原动作的最大局部转角为左 {wrist['L']:.2f}°、右 {wrist['R']:.2f}°。手指的局部动作和整只手的朝向需要分别判断。"]
+    if info.get('adaptive_flex') and info.get('elbow_review') is not None:
+        e=info['elbow_review']
+        lines+=['','## 屈肘补偿','',
+                f"手势投影引导允许肘部沿原动作展示过的屈伸方向增加补偿。正式段有 {e['frames']} 帧的单侧或双侧肘部修正超过常规 {e['limit_deg']:g}°，最大 {e['peak_deg']:.2f}°。"
+                '可用 [肘部复核表](Elbows.csv) 定位，旋转量为求值后的相对原动作偏角。']
     if best:
         lines+=['','## 重建动作','',
                 '在同一骨架启用原动作，选择 Character → 人物自碰撞 → 从报告重建副本，打开 [Repair.npz](Repair.npz)。请将 [Action.json](Action.json) 与它放在同一目录。插件检查原曲线与手柄、骨骼映射后创建可编辑动作。']
@@ -218,8 +227,12 @@ def publish(folder,last,*,progress=None):
     final=read_series(folder/str(best))
     requested=defaultdict(list)
     changes=[]
+    deferred=[]
     prev=original
     for i in range(1,last+1):
+        skipped=folder/str(i-1)/'Deferred.json'
+        if skipped.exists():
+            deferred.extend([i,t,label((a,b)),a,b] for t,a,b in load(skipped))
         for t,a,b in load(folder/str(i-1)/'Requested.json'):
             requested[t,a,b].append(i)
         updated=read_series(folder/str(i))
@@ -232,6 +245,9 @@ def publish(folder,last,*,progress=None):
     write_csv(out/'IterationChanges.csv',
               '轮次|帧|部位|图距|类别|变化|上轮等级|现等级|上轮面积cm²|现面积cm²|上轮间距mm|现间距mm|甲|乙',
               changes)
+    if deferred:
+        info['deferred_ik']=len(deferred)
+        write_csv(out/'Deferred.csv','轮次|帧|同一 IK 链关节|甲|乙',deferred)
     keys=load(folder/str(best)/'Keys.json') if best else []
     base,fit=Sample(folder/'0'),Sample(folder/str(best))
     base.assert_same(fit)
@@ -262,6 +278,13 @@ def publish(folder,last,*,progress=None):
         blocked=sum(r['state']=='blocked' for r in main))
     intervals=_intervals(rows)
     frames,peaks=_motion(base,fit,info)
+    if info.get('adaptive_flex'):
+        elbows=[(r['frame'],*(r['per_control_deg'].get(s+'Fore',0.) for s in 'LR'))
+                for r in frames if r['frame']>=info['motion_start']]
+        over=[e for e in elbows if max(e[1:])>LIMITS['Fore']]
+        info['elbow_review']=dict(frames=len(over),limit_deg=LIMITS['Fore'],
+                                  peak_deg=max((max(e[1:]) for e in elbows),default=0.))
+        write_csv(out/'Elbows.csv','帧|左肘偏转度|右肘偏转度',over)
     screen=Screen(base)
     if screen.camera:
         np.savez_compressed(out/'ProjectionCamera.npz',matrices=screen.m,near=screen.near)
@@ -281,6 +304,12 @@ def publish(folder,last,*,progress=None):
         info['protected_frames']=load(folder/str(best)/'Protected.json')
     save(out/'Action.json',info)
     _csv(out,rows,intervals,history,frames,peaks,keys)
+    timing_fields=('evaluate','mesh','pose_camera','between_ticks')
+    if any(s.get('capture_detail') for s in history):
+        write_csv(out/'Timing.csv','轮次|帧数|采样总秒|切帧及依赖图秒|网格秒|骨骼及镜头秒|计时器间隔秒|并行复查秒|下一轮求解与读写秒',
+                  ([s['step'],s['samples'],s['capture_seconds'],
+                    *((s.get('capture_detail') or {}).get(k) for k in timing_fields),
+                    s['scan_seconds'],s.get('solve_seconds')] for s in history))
     by_frame=[[] for _ in original]
     for e in rows: by_frame[e['frame']].append(e)
     plot=[[max((v['area']*.01 for v in frame.values() if v['policy']=='strict'),default=0.)

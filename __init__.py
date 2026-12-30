@@ -2,7 +2,7 @@
 bl_info = {
     "name": "Character Collision • 人物自碰撞",
     "author": "ProjectNRY",
-    "version": (0, 5, 0),
+    "version": (0, 5, 1),
     "blender": (4, 3, 0),
     "location": "View3D > Sidebar > Character",
     "description": "MMD 素体自碰撞检测与迭代修复，存档两版动作并生成左右同步的 HTML 穿模回放",

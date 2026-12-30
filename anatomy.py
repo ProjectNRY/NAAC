@@ -117,7 +117,7 @@ def finger_envelope(mask,fps):
     return out
 
 
-def records(pm,t,h,patches):
+def records(pm,t,h,patches,*,clearance_normals=False):
     """Reduce to one actionable worst contact per frame/pair, preserving raw counts."""
     group=defaultdict(list)
     for e in patches:
@@ -167,7 +167,7 @@ def records(pm,t,h,patches):
         item['priority']=priority(item)
         # Normal of B minus normal of A approximates the shortest direction
         # for separating A from B. Use the actual contact, not a fitted hull.
-        if item['priority'] and kind!='contained':
+        if (item['priority'] or (clearance_normals and grade=='watch' and item['policy']=='strict')) and kind!='contained':
             if ncut:
                 sign=np.where(pm.names[parts[cut['i']]]==a,1.,-1.)
                 w=cut['length']/(1.+(norm(cut['a']-np.asarray(center))/22.)**2)

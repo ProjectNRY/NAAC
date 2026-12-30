@@ -25,24 +25,35 @@ def save(path,data):
     tmp=path.with_suffix('.new')
     tmp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding='utf8')
     # Another process can be reading the old status on Windows.
-    for attempt in range(6):
+    for attempt in range(12):
         try:
             tmp.replace(path)
             break
         except PermissionError:
-            if attempt==5: raise
+            if attempt==11:
+                # Missing one UI update must not invalidate a complete sample.
+                if path.name=='Worker.json': return
+                raise
             time.sleep(.01)
 
 
-def load(path):
-    return json.loads(path.read_text(encoding='utf8'))
+def load(path,*,optional=False):
+    # Windows may briefly deny opens while atomic replacement is in progress.
+    # Progress reads are advisory. A missed one is retried on the next tick.
+    for attempt in range(12):
+        try:
+            return json.loads(path.read_text(encoding='utf8'))
+        except (PermissionError,FileNotFoundError):
+            if optional: return None
+            if attempt==11: raise
+            time.sleep(.01)
 
 
 def read_series(folder):
     return [{(e['a'],e['b']):e for e in rows} for rows in load(folder/'Pairs.json')]
 
 
-def measure(d,progress,spacing,*,stream=False,base=None):
+def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False):
     # Once available, use the full source track to initialise the joint map.
     # For an unknown clip start from structural pairs, never the first pose.
     pm=PatchMap(d,step=spacing,joint_source=base if stream else None,
@@ -58,7 +69,7 @@ def measure(d,progress,spacing,*,stream=False,base=None):
         h=det.contacts(d.x[t],d.f[t])
         patches=pm.measure(t,h,detail=True)
         overlay=markers.extract(d,t,patches)
-        return records(pm,t,h,patches),markers.compact(patches),overlay
+        return records(pm,t,h,patches,clearance_normals=clearance_normals),markers.compact(patches),overlay
     rows,patches,marks=[],[],[]
     waiting=0.
     ready=0 if stream else d.n
@@ -93,7 +104,8 @@ def measure(d,progress,spacing,*,stream=False,base=None):
         verified=PatchMap(full,step=spacing)
         if set(verified.joints)!=set(pm.joints):
             progress('关节活动范围更新，重新复查',0,full.n)
-            rows,patches,full,_,_=measure(full,lambda _,i,n:progress('关节变化，重新复查',i,n),spacing)
+            rows,patches,full,_,_=measure(full,lambda _,i,n:progress('关节变化，重新复查',i,n),
+                                           spacing,clearance_normals=clearance_normals)
             return rows,patches,full,waiting,True
         d=full
     markers.write(d.src,marks)
@@ -151,7 +163,8 @@ def run(folder,step,*,stream=False):
         if (not np.array_equal(base.bones,d.bones) or not np.array_equal(base.f[0],d.f[0])
                 or not np.array_equal(base.region,d.region)):
             raise ValueError('动作副本的骨架或人体网格与原动作不一致')
-    series,patches,d,waiting,rescanned=measure(d,progress,config['spacing'],stream=stream,base=base)
+    series,patches,d,waiting,rescanned=measure(d,progress,config['spacing'],stream=stream,base=base,
+                                              clearance_normals=bool(step))
     if not step: base=d
     if step: base.assert_same(d)
     save(src/'Pairs.json',[list(g.values()) for g in series])
@@ -172,6 +185,7 @@ def run(folder,step,*,stream=False):
     stats.update(step=step,cost=cost(series,original),samples=d.n,
                  area_bands=summarize(patches,config['motion_start']),
                  capture_seconds=d.meta['seconds'],scan_seconds=time.perf_counter()-start,
+                 capture_detail=d.meta.get('timings'),
                  pipelined=stream,waiting_seconds=waiting,rescanned=rescanned,
                  screen=projection,screen_units='px' if screen.camera else 'mm')
     best=step
@@ -198,9 +212,20 @@ def run(folder,step,*,stream=False):
         if step:
             protected[np.asarray(load(src/'Protected.json'),dtype=np.intp)]=True
         stats['protected_frames']=int(protected.sum())
+        # Remember all previous high-priority conflicts even after they leave
+        # the detector's search radius. Include regressions of intermediate takes.
+        protected_pairs=[set() for _ in series]
+        for index in range(step):
+            past=original if not index else previous if index==step-1 else read_series(folder/str(index))
+            for t,frame in enumerate(past):
+                protected_pairs[t].update(pair for pair,e in frame.items()
+                    if e['policy']=='strict' and severity(e)>=2)
         fit=MotionFit(d,base,series,config['controls'],prior,step+1,protected=protected,
-                      fidelity=config.get('fidelity',.35),visual=config.get('visual',1.),screen=screen)
+                      fidelity=config.get('fidelity',.35),visual=config.get('visual',1.),screen=screen,
+                      previous_risks=protected_pairs)
         edits=fit.plan(lambda i,n:progress('联合求解骨骼',i,n))
+        stats['guarded_ik']=len(fit.deferred)
+        save(src/'Deferred.json',fit.deferred)
         stats['requested']=len(fit.requested)
         save(src/'Requested.json',fit.requested)
         stats['reason']='未发现可继续修复的部位，或受骨骼限制'
