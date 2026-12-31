@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-NGPL-3.0
-// Self-contained, silent comparison export. Keep encoding independent of
-// requestAnimationFrame and playback speed. No screen capture or network.
+// The full movie is already on disk. Encode only customized comparisons.
 const openVideoExport=(()=>{
   const bytes=(...v)=>new Uint8Array(v);
   const ascii=s=>new TextEncoder().encode(s);
@@ -105,10 +104,15 @@ const openVideoExport=(()=>{
     }
     return null;
   }
-  function rawImage(t){
-    const binary=atob(pages[t][0]),data=new Uint8Array(binary.length);
-    for(let i=0;i<data.length;i++)data[i]=binary.charCodeAt(i);
-    return data;
+  async function rawImage(t,files,signal){
+    if(files){
+      const file=files.get(imageName(t));
+      if(!file)throw Error('找不到 '+imagePath(t)+'，请重新选择帧图文件夹');
+      return new Uint8Array(await file.arrayBuffer());
+    }
+    const response=await fetch(imagePath(t),{signal});
+    if(!response.ok)throw Error('无法加载 '+imagePath(t));
+    return new Uint8Array(await response.arrayBuffer());
   }
   function stampLabels(ctx,t){
     const size=Math.max(14,Math.round(Ht/43)),pad=Math.round(size*.72);
@@ -132,15 +136,15 @@ const openVideoExport=(()=>{
       return support.supported?config:null;
     }catch{return null}
   }
-  async function raster(ctx,t,overlay,labels,raw){
+  async function raster(ctx,t,marks,labels,raw){
     const file=new Blob([raw],{type:'image/'+P.ext});
     const img=await createImageBitmap(file);
     try{
-      drawFrame(ctx,t,{img},overlay);
+      drawFrame(ctx,t,{img,overlay:marks},Boolean(marks));
       if(labels)stampLabels(ctx,t);
     }finally{img.close()}
   }
-  async function encode({first,last,format,overlay,labels,signal,progress}){
+  async function encode({first,last,format,overlay,labels,signal,progress,files}){
     const canvas=node('canvas');canvas.width=W;canvas.height=Ht;
     const ctx=canvas.getContext('2d',{alpha:false});
     const samples=[],all=last-first+1;
@@ -178,11 +182,13 @@ const openVideoExport=(()=>{
       }else if(format==='mp4')throw Error('当前浏览器不支持 H.264，请选择 WebM');
       for(let i=0;i<all;i++){
         check();
-        const t=first+i,raw=rawImage(t);
-        const direct=!encoder&&!labels&&P.ext==='webp'&&(!overlay||!pages[t].slice(1).some(Boolean))?webpFrame(raw):null;
+        const t=first+i;
+        const [raw,marks]=await Promise.all([rawImage(t,files,signal),overlay?overlayFor(t):null]);
+        check();
+        const direct=!encoder&&!labels&&P.ext==='webp'&&!marks?.some(Boolean)?webpFrame(raw):null;
         if(direct)samples.push({key:true,data:direct});
         else{
-          await raster(ctx,t,overlay,labels,raw);check();
+          await raster(ctx,t,marks,labels,raw);check();
           if(encoder){
             if(encoder.encodeQueueSize>=4){
               await new Promise(resolve=>{
@@ -222,8 +228,11 @@ const openVideoExport=(()=>{
     }
   }
   function open(){
-    if(!compared)return;
+    const movie=node('a','ghost','下载完整视频（无标记）');
+    movie.href=P.video;movie.download=P.video;
+    if(!compared){movie.click();return}
     const content=popup('导出对比视频'),form=node('form','exportForm');
+    content.append(movie);
     const select=(id,items)=>{
       const el=node('select');el.id=id;
       for(const [value,text] of items){
@@ -254,6 +263,23 @@ const openVideoExport=(()=>{
     header.append(node('span','','原动作'),icon('arrow'),node('span','','最终版（'+roundTitle(c.best)+'）'));
     form.append(header);
     field('范围',range);field('帧号',bounds);field('格式',format);form.append(flags,info);
+    // Local images may be displayed in a canvas but browsers block reading
+    // the pixels back. A user-selected folder supplies origin-clean Blobs.
+    let files=null;
+    if(location.protocol==='file:'){
+      const picker=node('input');
+      picker.type='file';picker.multiple=true;picker.required=true;
+      picker.setAttribute('webkitdirectory','');
+      picker.onchange=()=>{
+        files=new Map();
+        for(const file of picker.files){
+          const path=file.webkitRelativePath||file.name;
+          if(path.split('/').length<=2&&file.name.endsWith('.'+P.ext))files.set(file.name,file);
+        }
+      };
+      form.append(node('p','exportInfo','自定义导出需选择本报告的 '+P.frame_dir+' 文件夹。图片仅在本机读取。下载上方完整视频无需选择文件。'));
+      field('帧图文件夹',picker);
+    }
     const bar=node('progress'),status=node('div','exportStatus'),actions=node('div','exportActions');
     const start=node('button','solid','开始导出'),cancel=node('button','ghost','取消');
     const again=node('a','ghost','重新下载');
@@ -304,6 +330,14 @@ const openVideoExport=(()=>{
       if(job||!form.reportValidity())return;
       const begin=+first.value,end=+last.value;
       const overlay=$('exportRed').checked,labels=$('exportLabels').checked;
+      if(location.protocol==='file:'){
+        for(let t=begin;t<=end;t++){
+          if(!files?.has(imageName(t))){
+            status.textContent='缺少 '+imageName(t)+'，请选择对应的 '+P.frame_dir+' 文件夹';
+            status.classList.add('cross');return;
+          }
+        }
+      }
       const ext=format.value==='mp4'?'mp4':'webm';
       const name=String(c.action).replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').slice(0,110);
       const stem=name+'_R'+c.best+'_F'+begin+'-F'+end+(overlay?'_Red':'');
@@ -323,7 +357,7 @@ const openVideoExport=(()=>{
           Math.floor(count*100/total)+'%　'+fmt(count)+' / '+fmt(total)+' 帧';
       };
       try{
-        const file=await encode({first:begin,last:end,format:format.value,overlay,labels,signal:job.signal,progress});
+        const file=await encode({first:begin,last:end,format:format.value,overlay,labels,signal:job.signal,progress,files});
         if(closed||job.signal.aborted)return;
         url=URL.createObjectURL(file);
         again.download=stem+'.'+ext;again.href=url;again.hidden=false;

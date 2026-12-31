@@ -1,12 +1,14 @@
 """Non-blocking operators for the Character sidebar."""
 from datetime import datetime
 from pathlib import Path
+import subprocess
+import sys
 import bpy
 
-from . import ADDON_ID, repair
+from . import ADDON_ID, repair, report_export, surface_panel
 from .action_edit import bind, repair_range, load_repair
 from .mmd_surface import CN, find_rig, rig_choices, mmd_ready
-from .bridge import executable, PROGRAM_NAME, SolverUnavailable
+from .bridge import executable, python_path, PROGRAM_NAME, SolverUnavailable
 
 
 class NAAC_Preferences(bpy.types.AddonPreferences):
@@ -35,6 +37,9 @@ def _span(first, last):
 
 
 class NAAC_Settings(bpy.types.PropertyGroup):
+    surface_region: bpy.props.EnumProperty(name='部位', items=surface_panel.REGIONS)
+    surface_overview: bpy.props.BoolProperty(name='全部部位覆盖', default=False)
+    surface_all_slots: bpy.props.BoolProperty(name='显示全部候选槽', default=False)
     range_mode: bpy.props.EnumProperty(name='修正范围', default='FULL', update=_default_range,
         items=[('FULL', '完整动作', '从 F1 修正至场景结束帧，保留 F0 参考姿态'),
                ('CUSTOM', '自定义区间', '仅修正指定的整数帧，始终复查整段动作')])
@@ -60,26 +65,6 @@ class NAAC_Settings(bpy.types.PropertyGroup):
         description='尽量保留原动作在镜头中的关节与双手相对位置。0 关闭投影引导，始终检查全身')
     directory: bpy.props.StringProperty(name='报告目录',subtype='DIR_PATH',default='//NAAC',
         description='为每次报告建立单独目录。大文件写入临时目录')
-
-
-class LIVE_NYIRUSU_NAAC_OT_check_body(bpy.types.Operator):
-    bl_idname='live_nyirusu_naac.check_body'
-    bl_label='检查主体范围'
-    bl_description='本地核对骨架、人体分区和网格规模，不进行穿模判定'
-
-    def execute(self,context):
-        from .mmd_surface import BodySurface
-        if repair.current or context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
-            self.report({'INFO'},'请先结束采样并暂停播放')
-            return {'CANCELLED'}
-        try:
-            body=BodySurface(context)
-            self.report({'INFO'}, f'{body.rig.name} · {len(body.parts)} 个主体网格 · '
-                        f'{len(body.xyz):,} 顶点 · {len(body.faces):,} 三角面')
-        except Exception as exc:
-            self.report({'ERROR'},str(exc))
-            return {'CANCELLED'}
-        return {'FINISHED'}
 
 
 class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
@@ -182,6 +167,61 @@ class LIVE_NYIRUSU_NAAC_OT_recover(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class LIVE_NYIRUSU_NAAC_OT_export_report(bpy.types.Operator):
+    bl_idname = 'live_nyirusu_naac.export_report'
+    bl_label = '导出最后一次报告'
+    bl_description = '将当前工程最近完成的报告、图片、视频和动作存档打包为 ZIP，并打开所在文件夹'
+    _process = None
+
+    @classmethod
+    def poll(cls, context):
+        return not repair.current and (cls._process is None or cls._process.poll() is not None)
+
+    def execute(self, context):
+        directory = context.window_manager.live_nyirusu_naac.directory
+        root = None
+        try:
+            if directory and (bpy.data.filepath or not directory.startswith('//')):
+                root = Path(bpy.path.abspath(directory)).resolve()
+            folder = report_export.latest_report(repair.last, bpy.data.filepath, root)
+            self._target = report_export.archive_path(folder)
+            # Large reports contain thousands of frames. Keep compression off the UI thread.
+            self._job = subprocess.Popen(
+                [str(python_path()), '-I', '-B', '-X', 'utf8', report_export.__file__,
+                 str(folder), str(self._target)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        type(self)._process = self._job
+        self._timer = context.window_manager.event_timer_add(0.25, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type != 'TIMER' or self._job.poll() is None:
+            return {'PASS_THROUGH'}
+        context.window_manager.event_timer_remove(self._timer)
+        if type(self)._process is self._job:
+            type(self)._process = None
+        _, error = self._job.communicate()
+        if self._job.returncode or not self._target.is_file():
+            message = error.decode('utf8', errors='replace').strip() or '未生成 ZIP 文件'
+            self.report({'ERROR'}, '导出报告失败：' + message)
+            return {'CANCELLED'}
+        try:
+            if sys.platform == 'win32':
+                subprocess.Popen(['explorer.exe', '/select,', str(self._target)])
+            else:
+                bpy.ops.wm.path_open(filepath=str(self._target.parent))
+        except (OSError, RuntimeError):
+            self.report({'WARNING'}, f'报告已导出，无法打开文件夹：{self._target}')
+            return {'FINISHED'}
+        self.report({'INFO'}, f'已导出 {self._target.name}')
+        return {'FINISHED'}
+
+
 class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
     bl_idname = "live_nyirusu_naac.export_sample"
     bl_label = "导出采样"
@@ -202,8 +242,11 @@ class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES=(NAAC_Preferences,NAAC_Settings,LIVE_NYIRUSU_NAAC_OT_check_body,LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
-         LIVE_NYIRUSU_NAAC_OT_export_sample)
+CLASSES=(NAAC_Preferences, NAAC_Settings, surface_panel.NAAC_SurfaceBinding,
+         surface_panel.LIVE_NYIRUSU_NAAC_OT_export_surface,
+         surface_panel.LIVE_NYIRUSU_NAAC_OT_binding, surface_panel.LIVE_NYIRUSU_NAAC_OT_check_body,
+         LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
+         LIVE_NYIRUSU_NAAC_OT_export_sample, LIVE_NYIRUSU_NAAC_OT_export_report)
 
 
 def _line(layout, title, value, icon='NONE'):
@@ -466,6 +509,7 @@ def draw(layout,context,scan=None):
         primary.scale_y=1.45
         primary.operator('live_nyirusu_naac.repair',icon='PLAY').scan_only=False
         buttons.operator('live_nyirusu_naac.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
+    surface_panel.draw(layout, context, rig, opts, ready)
     _result(layout,context,rig,repair.last,ready)
     advanced=_section(layout,'Options','高级设置')
     if advanced is not None:
@@ -494,5 +538,8 @@ def draw(layout,context,scan=None):
         row=tools.row()
         row.enabled=ready and bool(rig) and scene.frame_end>0
         row.operator('live_nyirusu_naac.export_sample',icon='EXPORT')
+        exporting = LIVE_NYIRUSU_NAAC_OT_export_report._process
+        tools.operator('live_nyirusu_naac.export_report', icon='PACKAGE',
+                       text='正在导出报告…' if exporting and exporting.poll() is None else '导出最后一次报告')
         if scan and rig and scan['rig']==rig.name:
             _single(tools,scan)

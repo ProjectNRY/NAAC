@@ -14,12 +14,24 @@ from .action_edit import (describe,bind,apply,fingerprint,guard_fingers,guard_ra
 from .stage import open_stage
 from .capture import capture
 from .kinematics import ReferencePose
-from .mmd_surface import find_rig
+from .mmd_surface import CoverageError, find_rig
 from . import bridge
 from .bridge import save,load
 
 current=None
 last=None
+_surface=None
+
+
+def remember_surface(scene, rig, coverage):
+    """Store plain metadata only. Never keep a sampled Blender object alive."""
+    global _surface
+    _surface = (scene.session_uid, rig.session_uid, coverage)
+
+
+def last_surface(scene, rig):
+    if _surface and _surface[:2] == (scene.session_uid, rig.session_uid):
+        return _surface[2]
 
 
 def _refresh():
@@ -63,8 +75,13 @@ def start(context,directory,iterations=3,motion_start=1,*,cache_root=None,spacin
                         isolation_fallback=job.stage.fallback)
         save(job.work/'Run.json',job.info)
         job.begin_scan()
-    except Exception:
-        job.finish(traceback.format_exc())
+    except Exception as exc:
+        error = traceback.format_exc()
+        try:
+            if isinstance(exc, CoverageError):
+                job.record_surface(exc.coverage)
+        finally:
+            job.finish(error)
         raise
     return job
 
@@ -95,6 +112,8 @@ class SampleExport:
         if current is not self: return
         self.stage.close()
         current = None
+        if meta.get('coverage') and self.project == bpy.data.filepath:
+            remember_surface(self.stage.source, self.rig, meta['coverage'])
         last = dict(project=self.project, rig=meta.get("rig"), work=str(self.folder),
                     output=str(self.folder), exported=meta.get("status")=="complete",
                     error=meta.get("error"), phase="已取消" if self.cancel else "导出采样")
@@ -113,9 +132,11 @@ def export_sample(context, folder, *, sample_wait_ms=50, disable_rigid_body=True
         capture(context, folder, context.scene.frame_end, rig=job.stage.rig, guard=job.guard,
                 progress=job.progress, on_finish=job.complete, check_baseline=False,
                 camera=job.stage.camera, stage=job.stage, sample_wait_ms=sample_wait_ms)
-    except Exception:
+    except Exception as exc:
         if job.stage: job.stage.close()
         current = None
+        if isinstance(exc, CoverageError):
+            remember_surface(context.scene, job.rig, exc.coverage)
         raise
 
 
@@ -196,6 +217,12 @@ class Session:
         if frame is None and fingerprint(self.orig,self.slot)!=self.hash:
             raise RuntimeError('原动作已被编辑，停止任务')
 
+    def record_surface(self, coverage):
+        remember_surface(self.scene, self.rig, coverage)
+        self.info['coverage'] = coverage
+        save(self.output/'Surface.json', coverage)
+        save(self.work/'Run.json', self.info)
+
     def begin_scan(self):
         self.guard()
         self.streaming=False
@@ -206,6 +233,7 @@ class Session:
         capture(bpy.context,self.work/str(self.step),self.end,rig=self.stage.rig,guard=self.guard,
                 progress=self.capture_progress,stream=self.begin_stream,
                 program=self.program,
+                on_surface=self.record_surface if self.step == 0 else None,
                 camera=None if self.step else self.stage.camera,on_finish=self.captured,
                 stage=self.stage,sample_wait_ms=self.info['sample_wait_ms'])
 

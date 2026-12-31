@@ -11,6 +11,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 
@@ -121,17 +122,20 @@ def windows_zig():
 
 
 def package(output, prefix, files, loader=None):
+    # ZipInfo defaults to 1980. An equal-size Python update would then match
+    # the previous install's timestamp-based bytecode cache.
+    built_at = time.localtime()[:6]
     with staging(DIST) as temp:
         pending = temp / output.name
         with zipfile.ZipFile(pending, "w") as archive:
             archive.mkdir(prefix + "/")
             if loader:
-                archive.writestr(zipfile.ZipInfo(f"{prefix}/__init__.py"), loader.encode("utf-8"),
+                archive.writestr(zipfile.ZipInfo(f"{prefix}/__init__.py", built_at), loader.encode("utf-8"),
                                  compress_type=zipfile.ZIP_DEFLATED)
             for path, relative in files:
                 if path.is_symlink() or not path.is_file():
                     raise ValueError(f"Expected a regular file: {path}")
-                entry = zipfile.ZipInfo(f"{prefix}/{relative}")
+                entry = zipfile.ZipInfo(f"{prefix}/{relative}", built_at)
                 entry.external_attr = 0o100644 << 16
                 archive.writestr(entry, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED,
                                  compresslevel=9)

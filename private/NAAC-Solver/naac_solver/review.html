@@ -44,6 +44,17 @@
       <button data-help="counts" title="穿模帧统计说明"></button>
     </div>
   </div>
+  <details id="surfaceScope" class="card" hidden>
+    <summary><strong>F0 蒙皮覆盖</strong> <span id="surfaceSummary"></span></summary>
+    <div class="warningBody">
+      <p id="surfaceNotes"></p>
+      <p>覆盖按骨段上的横截面估算。若仅选中肩、腕或颈部的一小片，相关部位的碰撞可能漏检。请在 Blender 的「蒙皮绑定」里核对材质和顶点组。</p>
+      <div class="warningTable"><table>
+        <thead><tr><th>部位</th><th>覆盖截面</th><th>三角面</th><th>面积 cm²</th><th>参与检测的网格与材质</th><th>提示</th></tr></thead>
+        <tbody id="surfaceRows"></tbody>
+      </table></div>
+    </div>
+  </details>
   <details id="meshWarnings" class="card" hidden>
     <summary><strong>网格警告</strong> <span id="warningCount"></span> <span class="warningHint">查看位置与排查建议</span></summary>
     <div class="warningBody">
@@ -71,6 +82,7 @@
           <div id="screen">
             <canvas id="video" width="1536" height="960" aria-label="左右同步回放"></canvas>
             <div id="busy" role="status"><span class="spin"></span>载入回放</div>
+            <div id="overlayNote" role="status" hidden></div>
             <div id="labels">
               <div><span id="nameA">原动作</span><output id="traceA"></output></div>
               <div><span id="nameB">修复版</span><output id="traceB"></output></div>
@@ -237,8 +249,7 @@
   </details>
 </template>
 <noscript>请在允许 JavaScript 的浏览器中打开此报告。</noscript>
-<script id="media" type="application/json">__FRAMES__</script>
-<script id="data" type="application/json">__DATA__</script>
+<script src="ReviewData.js"></script>
 <script>__SCRIPT__</script>
 </body>
 </html>

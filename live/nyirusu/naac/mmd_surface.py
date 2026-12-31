@@ -1,13 +1,14 @@
-"""Read-only selection of the body shell from MMD rigs in Blender.
-
-Bone names and weights establish anatomy before material and seam filtering.
-No project paths, object names, or vertex indices.
-"""
+"""Read the F0 body shell from MMD rigs without changing the source mesh."""
 import re
 import unicodedata
 from collections import defaultdict
+from functools import cached_property
+from time import perf_counter
 
 import numpy as np
+
+from .surface_bindings import apply_bindings, replaced_regions, resolve_bindings
+from .surface_geometry import SurfaceGeometry, _labels, seam_ids
 
 CN = {"Head": "头壳与颈", "Torso": "躯干", "Hip": "髋部"}
 for _s, _t in [('L', '左'), ('R', '右')]:
@@ -35,8 +36,7 @@ def pmx_name(bone):
 _SIDE_SUFFIX = re.compile(r'(.+)[._-]([LR])$', re.IGNORECASE)
 
 
-def region(name_j):
-    """Classify deform weights only. Never rewrite PMX identities or controls."""
+def _anatomical_name(name_j):
     name = unicodedata.normalize('NFKC', name_j).strip()
     match = _SIDE_SUFFIX.fullmatch(name)
     if match:
@@ -45,6 +45,12 @@ def region(name_j):
             name = stem
         else:
             name = ('左' if side.upper() == 'L' else '右') + stem
+    return name
+
+
+def region(name_j):
+    """Classify deform weights only. Never rewrite PMX identities or controls."""
+    name = _anatomical_name(name_j)
     if name in ('頭', '首', '首根元'):
         return 'Head'
     if re.fullmatch(r'上半身(?:先|[0-9]+)?|胸', name):
@@ -66,19 +72,23 @@ def region(name_j):
     return None
 
 
-def bone_map(rig):
+def bone_map(rig, *, landmarks=None):
     roles, keys = {}, {}
     joints = defaultdict(set)
     for bone in rig.pose.bones:
         if not bone.bone.use_deform:
             continue
         original = pmx_name(bone)
-        value = region(original)
+        name = original
+        value = region(name)
         # MMD Tools may keep the side only in the Blender bone/group suffix.
         # The PMX role always wins, even if the Blender name was edited.
         if value is None and _SIDE_SUFFIX.fullmatch(bone.name):
-            value = region(bone.name)
+            name = bone.name
+            value = region(name)
         if value is not None:
+            if landmarks is not None:
+                landmarks.setdefault(_anatomical_name(name), bone.name)
             roles[bone.name] = value
             keys[bone.name] = original
             joints[tuple(bone.bone.head_local)].add(value)
@@ -102,6 +112,46 @@ def bone_map(rig):
         roles[bone.name] = value
         keys[bone.name] = pmx_name(bone)
     return roles, keys
+
+
+def _axes(rig, landmarks, scale):
+    """Sample the length of a limb between pivots, not along display bone tails."""
+    points = {}
+    for key, name in landmarks.items():
+        bone = rig.pose.bones.get(name)
+        if bone:
+            points[key] = np.array([rig.matrix_world @ bone.head,
+                                    rig.matrix_world @ bone.tail], dtype=float) * scale
+    axes = {}
+
+    def segment(role, starts, ends):
+        src = next((points[k] for k in starts if k in points), None)
+        if src is None:
+            return
+        end = next((points[k][0] for k in ends if k in points), src[1])
+        if np.linalg.norm(end - src[0]) > 1.e-5:
+            axes[role] = (src[0], end)
+
+    segment('Torso', ['上半身'], ['首', '首根元', '上半身2'])
+    segment('Hip', ['下半身', '腰'], [])
+    segment('Head', ['頭'], [])
+    if '首' in points and '頭' in points:
+        # Neck weights alone must never pass the head check. A PMX head tail
+        # can be a tiny display handle, so estimate the skull from the neck.
+        head = points['頭'][0]
+        up = head - points['首'][0]
+        if np.linalg.norm(up) > 1.e-5:
+            axes['Head'] = (head, head + 1.65 * up)
+    for side, prefix in (('L', '左'), ('R', '右')):
+        def limb(role, starts, ends):
+            segment(side + role, [prefix + n for n in starts], [prefix + n for n in ends])
+        limb('Arm', ['腕'], ['ひじ'])
+        limb('Fore', ['ひじ'], ['手首'])
+        limb('Hand', ['手首'], ['中指2', '中指1', '人指2', '手先'])
+        limb('Thigh', ['足', '足D'], ['ひざ', 'ひざD'])
+        limb('Shin', ['ひざ', 'ひざD'], ['足首', '足首D'])
+        limb('Foot', ['足首', '足首D'], ['つま先', '足先EX', '足先'])
+    return axes
 
 
 def character_rig(scene, obj):
@@ -151,26 +201,22 @@ def skin_label(name):
         r"(?:双腿|雙腿)?裸腿|裸手|素手|素足|裸足|赤足|裸脚|裸臂)\d*", n))
 
 
-def skin_material(material):
-    if not material:
-        return False
-    return skin_label(material.mmd_material.name_j.strip() or material.name)
-
-
 _NON_SKIN = re.compile(
-    r'靴|鞋|袜|襪|足袋|手袋|手套|袖|衣|服|裙|裤|褲|髪|头发|頭髮|飾|饰|汗|'
+    r'靴|鞋|袜|襪|足袋|手袋|手套|袖|衣|服|裙|裤|褲|髪|髮|头发|頭髮|飾|饰|汗|'
     r'ソックス|ストッキング|タイツ|ブーツ|シューズ|グローブ|パンツ|スカート|エプロン|リボン|'
     r'sock|stocking|tights|shoe|boot|glove|sleeve|cloth|dress|skirt|pants|underwear|'
     r'hair|accessor|ornament|ribbon|sweat')
 
 
-def _excluded_material(material):
-    """Veto clothing and accessories even when they use normal limb weights."""
+def _material_hint(material):
+    """A small preference between geometric candidates, never a selection mask."""
     if not material:
-        return False
-    data = material.mmd_material
-    return any(_NON_SKIN.search(normal(name)) for name in
-               (data.name_j, getattr(data, 'name_e', ''), material.name))
+        return 0
+    data = getattr(material, 'mmd_material', None)
+    names = (getattr(data, 'name_j', ''), getattr(data, 'name_e', ''), material.name)
+    if any(_NON_SKIN.search(normal(name)) for name in names):
+        return -1
+    return int(any(skin_label(name) for name in names))
 
 
 def _scope_for(context, rig, scope):
@@ -236,35 +282,6 @@ def world_mm(obj, indices, scale):
     return (co @ mat[:3, :3].T + mat[:3, 3]) * scale
 
 
-def _labels(count, edges):
-    """Disjoint sets without modifying the Blender mesh."""
-    labels = np.arange(count, dtype=np.int32)
-    while True:
-        a, b = labels[edges[:, 0]], labels[edges[:, 1]]
-        sel = a != b
-        if not sel.any():
-            return labels
-        np.minimum.at(labels, np.maximum(a[sel], b[sel]), np.minimum(a[sel], b[sel]))
-        while True:
-            u = labels[labels]
-            if np.array_equal(labels, u):
-                break
-            labels = u
-
-
-def seam_ids(p, precision=.005):
-    # Only sub-pixel duplicates of a UV seam are topological neighbours.
-    # These IDs never override a test for an actual interior crossing.
-    from mathutils.kdtree import KDTree
-    tree = KDTree(len(p))
-    for i, pos in enumerate(p):
-        tree.insert(pos, i)
-    tree.balance()
-    edges = [(i, j) for i, pos in enumerate(p) for _, j, _ in tree.find_range(pos, precision)
-             if i < j and np.dot(p[i]-p[j], p[i]-p[j]) <= precision ** 2]
-    return _labels(len(p), np.asarray(edges, dtype=np.int32).reshape(-1, 2))
-
-
 def _components(tri, co):
     ids = seam_ids(co)
     fv = ids[tri]
@@ -272,21 +289,26 @@ def _components(tri, co):
     return _labels(len(ids), edge)[fv[:, 0]]
 
 
-def _mesh_roles(o, faces, mapping):
+def _mesh_roles(o, faces, mapping, landmarks):
     """Vote on every evaluated triangle before considering its material."""
     names = list(CN)
     groups = {g.index: names.index(mapping[g.name]) for g in o.vertex_groups if g.name in mapping}
     scores = np.zeros((len(o.data.vertices), len(names)), dtype=np.float32)
+    primary = {g.index for g in o.vertex_groups if g.name in landmarks}
+    direct = np.zeros(len(scores), dtype=np.float32)
     for i, vertex in enumerate(o.data.vertices):
         for w in vertex.groups:
             if w.group in groups and w.weight > 1e-7:
                 scores[i, groups[w.group]] += w.weight
+                if w.group in primary:
+                    direct[i] += w.weight
     score = scores[faces[:, 0]]
     score += scores[faces[:, 1]]
     score += scores[faces[:, 2]]
     role = np.array(names)[np.argmax(score, axis=1)]
-    role[score.sum(axis=1) < 1e-6] = ''
-    return role
+    total = score.sum(axis=1)
+    role[total < 1e-6] = ''
+    return role, direct[faces].sum(axis=1) / np.maximum(total, 1.e-6)
 
 
 def _mesh_sources(o, used, mapping, aliases):
@@ -405,193 +427,150 @@ class _MeshLayout:
 
 
 class _WeightedMesh:
-    """Keep candidate masks in the original triangle order for frame capture."""
-    def __init__(self, obj, evaluated, mapping, rule):
-        self.obj = obj
-        self.evaluated = evaluated
+    """Keep source triangle IDs, including candidates rejected by the automatic pass."""
+    def __init__(self, obj, evaluated, source, mapping, primary, scale, rule):
+        self.obj, self.name = obj, source.name
         self.faces = field(evaluated.data.loop_triangles, 'vertices', 3)
-        self.regions = _mesh_roles(evaluated, self.faces, mapping)
+        self.regions, self.direct = _mesh_roles(evaluated, self.faces, mapping, primary)
         self.materials = field(evaluated.data.loop_triangles, 'material_index')
+        self.evaluated = evaluated
+        self.xyz = world_mm(evaluated, slice(None), scale)
+        self.slots = []
+        for index in range(max(len(evaluated.material_slots), int(self.materials.max(initial=0))+1)):
+            slot = evaluated.material_slots[index] if index < len(evaluated.material_slots) else None
+            mat = slot.material if slot else None
+            # FULL_COPY can append .001 to names. UI rules refer to source slots.
+            if index < len(source.material_slots):
+                mat = source.material_slots[index].material
+            self.slots.append(dict(object=self.name, slot=index, material=mat.name if mat else '',
+                                   hint=_material_hint(mat),
+                                   visible=getattr(getattr(mat, 'mmd_material', None), 'alpha', 1.) > .001))
         self.exact = rule is not None and ('group' in rule or 'all' in rule)
-        if rule is not None:
-            self.keep = _explicit_mask(evaluated, rule, self.faces, self.materials)
-            return
-
-        skin, excluded = [], []
-        for index, slot in enumerate(evaluated.material_slots):
-            if skin_material(slot.material):
-                skin.append(index)
-            elif _excluded_material(slot.material):
-                excluded.append(index)
-        weighted = self.regions != ''
-        self.keep = weighted & np.isin(self.materials, skin)
-        self.unknown = weighted & ~self.keep & ~np.isin(self.materials, excluded)
+        self.keep = (_explicit_mask(evaluated, rule, self.faces, self.materials) if rule is not None
+                     else np.zeros(len(self.faces), dtype=bool))
 
 
-def _edge_neighbors(tri, points):
-    """Pair faces only across full edges with exactly two incident triangles."""
-    vertices = seam_ids(points)[tri]
-    vertices.sort(axis=1)
-    valid = (vertices[:, 0] < vertices[:, 1]) & (vertices[:, 1] < vertices[:, 2])
-    v = vertices[valid].astype(np.int64)
-    # Encode each undirected edge as one integer, keeping the original face ID.
-    edges = (v[:, (0, 0, 1)] * len(points) + v[:, (1, 2, 2)]).ravel()
-    order = np.argsort(edges)
-    starts = np.flatnonzero(np.r_[True, np.diff(edges[order]) != 0, True])
-    paired = starts[:-1][np.diff(starts) == 2]
-    faces = np.flatnonzero(valid)[order // 3]
-    return np.column_stack((faces[paired], faces[paired + 1]))
-
-
-def _complete_skin(meshes, scale):
-    """Extend a known skin boundary only into islands supplying missing regions."""
-    covered = set()
+def _legacy_islands(meshes):
+    """Preserve the original slots-only scope contract. Group and all are exact."""
+    best, parts = {}, []
     for mesh in meshes:
-        covered.update(np.unique(mesh.regions[mesh.keep]))
-    missing = sorted(set(CN) - covered)
-    if not covered or not missing:
-        return
-
-    # A slot can span several regions. Keep its connecting faces (e.g. the
-    # thigh above a missing shin) until the seam check, even across objects.
-    chunks, positions, triangles, anchors, needed = [], [], [], [], []
-    offset = 0
-    for mesh in meshes:
-        gap = mesh.unknown & np.isin(mesh.regions, missing)
-        slots = np.unique(mesh.materials[gap])
-        ids = np.flatnonzero(mesh.keep | (mesh.unknown & np.isin(mesh.materials, slots)))
+        ids = np.flatnonzero(mesh.keep)
         if not len(ids):
             continue
-        used, remap = np.unique(mesh.faces[ids], return_inverse=True)
-        positions.append(world_mm(mesh.evaluated, used, scale))
-        triangles.append(remap.reshape(-1, 3) + offset)
-        offset += len(used)
-        anchors.append(mesh.keep[ids])
-        needed.append(gap[ids])
-        chunks.append((mesh, ids))
+        used, local = np.unique(mesh.faces[ids], return_inverse=True)
+        tri = local.reshape(-1, 3)
+        xyz = mesh.xyz[used]
+        cc = np.zeros(len(ids), np.int32) if mesh.exact else _components(tri, xyz)
+        a, b, c = xyz[tri].transpose(1, 0, 2)
+        area = np.linalg.norm(np.cross(b-a, c-a), axis=1) * .5
+        roles = mesh.regions[ids]
+        for label in np.unique(cc):
+            mask = cc == label
+            for role in set(roles[mask]) - {''}:
+                size = float(area[mask & (roles == role)].sum())
+                if size > best.get(role, (0, None))[0]:
+                    best[role] = size, (mesh, int(label))
+        if not mesh.exact:
+            parts.append((mesh, ids, cc))
+    for mesh, ids, cc in parts:
+        mesh.keep[ids] = np.isin(cc, [n for _, (m, n) in best.values() if m is mesh])
 
-    if not any(mask.any() for mask in needed):
-        return
-    anchor = np.concatenate(anchors)
-    pairs = _edge_neighbors(np.vstack(triangles), np.vstack(positions))
-    a, b = pairs.T
-    # Label unknown islands separately so touching the same skin patch cannot
-    # join unrelated accessories. A point contact or one edge is insufficient.
-    labels = _labels(len(anchor), pairs[~anchor[a] & ~anchor[b]])
-    boundary = np.where(anchor[a], b, a)[anchor[a] != anchor[b]]
-    shared = np.bincount(labels[boundary], minlength=len(anchor))
-    fills_gap = np.zeros(len(anchor), dtype=bool)
-    fills_gap[labels[np.concatenate(needed)]] = True
-    include = (fills_gap & (shared >= 2))[labels]
-    start = 0
-    for mesh, ids in chunks:
-        mesh.keep[ids] |= include[start:start + len(ids)]
-        start += len(ids)
+
+class CoverageError(ValueError):
+    """Keep all candidate rows available even when a required region is missing."""
+    def __init__(self, coverage):
+        self.coverage = coverage
+        missing = [r for r in coverage['regions'] if not r['triangles']]
+        reason = '、'.join(r['label'] for r in missing if not r['slots'])
+        empty = '、'.join(r['label'] for r in missing if r['slots'])
+        details = [s for s in (reason and f'{reason}未找到对应的蒙皮三角面',
+                                empty and f'{empty}有权重但未选中表面') if s]
+        if coverage['unassigned']:
+            details.append(f"{coverage['unassigned']:,} 个选中面未分区，请使用整片归入")
+        super().__init__('未识别完整人台。' + '。'.join(details) +
+                         '。请在「蒙皮绑定」中检查 F0 覆盖并指定范围。')
 
 
 class BodySurface:
     """Construct the selection once at the neutral frame. Keep it fixed during motion."""
-    def __init__(self, context, rig=None, *, scope=None):
-        self.rig = rig or find_rig(context)
+    def __init__(self, context, rig=None, *, scope=None, stage=None, diagnose=False):
+        started = perf_counter()
+        self.rig = stage.rig if stage else (rig or find_rig(context))
         self.scale = float(context.scene.unit_settings.scale_length) * 1000.
         self.parts = []
         self.sources = {}
-        mapping, aliases = bone_map(self.rig)
+        landmarks = {}
+        mapping, aliases = bone_map(self.rig, landmarks=landmarks)
+        primary = set(landmarks.values())
         graph = context.evaluated_depsgraph_get()
-        self.scope = scope = _scope_for(context, self.rig, scope)
+        axes = _axes(self.rig.evaluated_get(graph), landmarks, self.scale)
+        self.scope = stage.scope if stage else _scope_for(context, self.rig, scope)
+        rules = stage.bindings if stage else resolve_bindings(context.scene, self.rig)
+        bound = {rule['object'] for rule in rules}
         meshes = []
         for obj in context.scene.objects:
             if obj.type != 'MESH' or obj.find_armature() != self.rig:
                 continue
-            if scope is not None and obj.name not in scope:
+            source = stage.source.objects[stage.names[obj.name]] if stage else obj
+            rule = self.scope.get(obj.name) if self.scope else None
+            if self.scope and rule is None and source.name not in bound:
                 continue
             o = obj.evaluated_get(graph)
-            if scope is None and not any(g.name in mapping for g in o.vertex_groups):
+            if rule is None and source.name not in bound and not any(g.name in mapping for g in o.vertex_groups):
                 continue
-            rule = scope[obj.name] if scope is not None else None
-            meshes.append(_WeightedMesh(obj, o, mapping, rule))
-        if scope is None:
-            _complete_skin(meshes, self.scale)
+            meshes.append(_WeightedMesh(obj, o, source, mapping, primary, self.scale, rule))
+        geometry = SurfaceGeometry(meshes, axes)
+        if self.scope:
+            _legacy_islands(meshes)
+        else:
+            geometry.select(replaced_regions(rules, CN))
+        apply_bindings(meshes, rules)
+        geometry.prefer_manual()
+        self.coverage = geometry.describe(CN, rules, bool(self.scope))
+        self.coverage['rig'] = stage.names[self.rig.name] if stage else self.rig.name
+        for row in self.coverage['regions']:
+            row['bones'] = [b for b in landmarks.values() if mapping[b] == row['role']]
+        self.coverage['timing_ms']['selection'] = round((perf_counter() - started)*1000, 2)
+        if diagnose:
+            return
+        if self.coverage['unassigned'] or any(not row['triangles'] for row in self.coverage['regions']):
+            raise CoverageError(self.coverage)
 
-        components, best = [], {}
-        for mesh in meshes:
-            ids = np.flatnonzero(mesh.keep)
-            if not len(ids):
-                continue
-            used, remap = np.unique(mesh.faces[ids], return_inverse=True)
-            tri = remap.reshape(-1, 3)
-            pos = world_mm(mesh.evaluated, used, self.scale)
-            regions = mesh.regions[ids]
-            # A named material can include ornaments. A painted mask or an
-            # explicitly designated whole mesh, by contrast, is authoritative.
-            cc = np.zeros(len(ids), np.int32) if mesh.exact else _components(tri, pos)
-            a, b, c = pos[tri].transpose(1, 0, 2)
-            area = np.linalg.norm(np.cross(b - a, c - a), axis=1) * .5
-            for label in np.unique(cc):
-                mask = cc == label
-                # Independent ornaments may share both the skin material and hip
-                # weights. Only the principal surface for each human region wins.
-                token = (mesh.obj.name, int(label))
-                for role in set(regions[mask]) - {''}:
-                    size = float(area[mask & (regions == role)].sum())
-                    if size > best.get(role, (0, None))[0]:
-                        best[role] = size, token
-            components.append((mesh, ids, cc, used, tri, pos))
-
-        token_set = {token for _, token in best.values()}
         offset = 0
         objects, ids_all, regions_all, mats = [], [], [], []
         positions, triangles = [], []
-        for mesh, ids, cc, used, tri, pos in components:
+        for mesh in meshes:
             obj = mesh.obj
-            pick = (np.isin(cc, [i for name, i in token_set if name == obj.name]) if not mesh.exact
-                    else np.ones(len(ids), dtype=bool))
-            if not pick.any():
+            ids = np.flatnonzero(mesh.keep)
+            if not len(ids):
                 continue
-            ids = ids[pick]
             role = mesh.regions[ids]
-            if (role == '').any():
-                raise ValueError(f"{obj.name} 主体含未识别的变形骨，需核对骨骼映射")
-            # Reuse the F0 sample after dropping unrelated surface islands.
-            if not pick.all():
-                keep, local = np.unique(tri[pick], return_inverse=True)
-                used, tri, pos = used[keep], local.reshape(-1, 3), pos[keep]
-            positions.append(pos)
-            triangles.append(tri.astype(np.int32) + offset)
-            # Allocate per-frame buffers only for meshes in the final surface.
+            used, local = np.unique(mesh.faces[ids], return_inverse=True)
+            positions.append(mesh.xyz[used])
+            triangles.append(local.reshape(-1, 3).astype(np.int32) + offset)
             layout = _MeshLayout(mesh.evaluated, mesh.faces, mesh.materials)
             remap = np.full(layout.vertices, -1, dtype=np.int32)
             remap[used] = np.arange(len(used), dtype=np.int32) + offset
             offset += len(used)
             self.parts.append((obj, layout, ids, used, remap))
-            objects.extend([obj.name] * len(ids))
-            mats.extend(np.asarray(layout.slots or ("",))[layout.materials[ids]])
+            objects.extend([mesh.name] * len(ids))
+            mats.extend(np.asarray([slot['material'] for slot in mesh.slots])[mesh.materials[ids]])
             ids_all.extend(ids)
             regions_all.extend(role)
             self.sources.update(_mesh_sources(mesh.evaluated, used, mapping, aliases))
-        missing = set(CN) - set(regions_all)
-        if missing:
-            def describe(roles):
-                return "、".join(CN[x] for x in sorted(roles))
-            if scope is not None:
-                raise ValueError("指定的主体范围未覆盖" + describe(missing) +
-                                 "。请核对 CollisionBody 或 BodyCollisionScope。")
-            weighted = {r for mesh in meshes for r in np.unique(mesh.regions)}
-            details = []
-            if missing - weighted:
-                details.append(describe(missing - weighted) + "未找到对应的蒙皮三角面")
-            if missing & weighted:
-                details.append(describe(missing & weighted) + "有蒙皮权重，但未确认皮肤表面")
-            raise ValueError("未识别完整人台。" + "。".join(details) +
-                             "。可指定 CollisionBody 顶点组或 BodyCollisionScope。")
         self.objects = np.array(objects)
         self.tri_ids = np.array(ids_all, dtype=np.int32)
         self.materials = np.array(mats)
         self.regions = np.array(regions_all)
         self.xyz, self.faces = np.vstack(positions), np.vstack(triangles)
-
         self.fixed = all(part[1].fixed for part in self.parts)
         self._triangles = None if self.fixed else np.empty_like(self.faces)
+
+    @cached_property
+    def weld(self):
+        # Only the final body vertices are valid solver indices. Reuse this
+        # mapping for the same F0 selection across repair passes.
+        return seam_ids(self.xyz)
 
     def read(self, graph, out=None):
         """Fill the caller's frame buffer and validate the entire evaluated layout."""

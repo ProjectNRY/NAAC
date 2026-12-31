@@ -4,6 +4,7 @@ import bpy
 import numpy as np
 
 from .mmd_surface import BodySurface, _scope_for
+from .surface_bindings import resolve_bindings
 
 
 def _dependencies(users, roots):
@@ -49,6 +50,8 @@ class Stage:
         self.hidden = []
         self.fallback = ''
         self.scope = _scope_for(context, rig, None)
+        self.bindings = resolve_bindings(self.source, rig)
+        self._surface = None
         self.rig = rig
         self.camera = camera
         self.names = {}
@@ -108,8 +111,21 @@ class Stage:
         if self.camera:
             self.camera = pairs[self.camera]
 
+    def surface(self, context):
+        """Share one selection across isolation, sampling and all repair passes."""
+        if self.scene.frame_current != 0 or self.scene.frame_subframe:
+            raise RuntimeError('请在 F0 建立蒙皮范围')
+        if self._surface is None:
+            self._surface = BodySurface(context, stage=self)
+        else:
+            xyz, faces = self._surface.read(context.evaluated_depsgraph_get())
+            if (not np.array_equal(faces, self._surface.faces)
+                    or not np.allclose(xyz, self._surface.xyz, atol=1.e-4, rtol=0)):
+                raise RuntimeError('F0 蒙皮或起始姿态已变化，请重新检查覆盖')
+        return self._surface
+
     def _isolate(self, users):
-        body = BodySurface(bpy.context, self.rig, scope=self.scope)
+        body = self.surface(bpy.context)
         visible = {part[0] for part in body.parts}
         keep = _dependencies(users, visible | {self.rig} | ({self.camera} if self.camera else set()))
         # With physics enabled every rigid body may influence another body.
@@ -164,6 +180,7 @@ class Stage:
             # A newly loaded file invalidates all RNA references from the old job.
             pass
         finally:
+            self._surface = None
             self.scene = None
             self.owned.clear()
 

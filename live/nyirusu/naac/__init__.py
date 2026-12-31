@@ -3,7 +3,7 @@
 bl_info = {
     "name": "NAAC-Plugin",
     "author": "CyanFalse (ProjectNRY)",
-    "version": (0, 9, 3),
+    "version": (0, 9, 5),
     "blender": (4, 4, 0),
     "location": "View3D > Sidebar > NAAC-Plugin",
     "description": "MMD 动作穿模检测与修复",
@@ -14,7 +14,7 @@ import time
 
 ADDON_ID = __package__.replace(".", "_")
 
-from .mmd_surface import BodySurface, seam_ids, character_rig
+from .mmd_surface import BodySurface, CoverageError, seam_ids, character_rig
 from . import bridge
 
 
@@ -23,7 +23,6 @@ def inspect_frame(context, current=False):
     scene = context.scene
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
         raise ValueError("请在物体模式下停播后检查")
-    import numpy as np
     from .mmd_surface import find_rig
     from .stage import open_stage
     program = bridge.check()
@@ -33,9 +32,8 @@ def inspect_frame(context, current=False):
     rig = find_rig(context)
     stage = open_stage(context, rig, None, options.disable_rigid_body, options.mute_other_meshes)
     try:
-        mesh = BodySurface(context, stage.rig, scope=stage.scope)
-        mesh.objects = np.asarray([stage.names[name] for name in mesh.objects])
-        weld = seam_ids(mesh.xyz)
+        mesh = stage.surface(context)
+        weld = mesh.weld
         pair = None
         if current and (f != 0 or sub):
             from .rig_track import RigTrack
@@ -47,6 +45,7 @@ def inspect_frame(context, current=False):
             pair = (f, sub, xyz, faces, track)
         result = bridge.inspect(mesh, weld, current=pair, program=program)
         result['rig'] = rig.name
+        panel.repair.remember_surface(stage.source, rig, mesh.coverage)
         result['elapsed'] = time.perf_counter() - start
         return result
     finally:
@@ -87,6 +86,11 @@ if bpy:
             _last = None
             try:
                 info = inspect_frame(context, self.current)
+            except CoverageError as exc:
+                from .mmd_surface import find_rig
+                panel.repair.remember_surface(context.scene, find_rig(context), exc.coverage)
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
             except bridge.SolverUnavailable as exc:
                 self.report({'INFO'}, str(exc))
                 return {'CANCELLED'}
@@ -113,6 +117,8 @@ def register():
     for cls in panel.CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.live_nyirusu_naac=bpy.props.PointerProperty(type=panel.NAAC_Settings)
+    bpy.types.Object.live_nyirusu_naac_bindings = bpy.props.CollectionProperty(
+        type=panel.surface_panel.NAAC_SurfaceBinding, name='NAAC 蒙皮绑定')
     bpy.types.Scene.live_nyirusu_naac_target=bpy.props.PointerProperty(
         name="角色骨架",type=bpy.types.Object,poll=character_rig,
         description="多个角色时指定本次检查的骨架")
@@ -137,6 +143,7 @@ def unregister():
     for cls in (LIVE_NYIRUSU_NAAC_PT_body, LIVE_NYIRUSU_NAAC_OT_scan_body):
         bpy.utils.unregister_class(cls)
     del bpy.types.WindowManager.live_nyirusu_naac
+    del bpy.types.Object.live_nyirusu_naac_bindings
     del bpy.types.Scene.live_nyirusu_naac_target
     del bpy.types.Scene.live_nyirusu_naac_camera
     for cls in reversed(panel.CLASSES):

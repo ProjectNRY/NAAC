@@ -70,19 +70,40 @@ def pack_round(original, measured, requested, controls, window):
     """
     if len(original)!=len(measured):
         raise ValueError('轮次复查帧数不一致')
+    return _pack_rows(_summary(original,measured,requested,controls,window),len(measured))
+
+
+def _pack_rows(entries, count, *, current=False):
     index={}
     legend=[]
-    rows=[[] for _ in measured]
+    rows=[[] for _ in range(count)]
     fields=('name','distance','kind','policy','state','result','before','after','static_near')
-    for e in _summary(original,measured,requested,controls,window):
+    if current:
+        fields+=('before_kind','after_kind')
+    for e in entries:
         key=(*e['pair'],*(e[k] for k in fields))
         code=index.get(key)
         if code is None:
             code=index[key]=len(legend)
             legend.append({k:e[k] for k in ('pair',*fields)})
         rows[e['frame']].append([code,e['before_area'],e['after_area'],e['before_gap'],
-                                 e['after_gap'],round(e['priority'],6)])
+                                 e['after_gap'],e['priority'] if current else round(e['priority'],6)])
     return dict(legend=legend,rows=rows)
+
+
+def viewer_payload(data):
+    """The full precision, expanded report remains available in Report.json."""
+    view={k:data[k] for k in ('config','history','warnings','contact_rounds','motion_frames',
+                              'plot','kinds','outcome','groups','policies','trace','screen_delta')}
+    view['contacts']=_pack_rows((e for row in data['rows'] for e in row),len(data['rows']),current=True)
+    later=data['warnings']['later']
+    if later:
+        fields=list(dict.fromkeys(k for r in later for k in r))
+        view['warnings']=dict(initial=data['warnings']['initial'],fields=fields,
+                              later=[[r.get(k) for k in fields] for r in later])
+    if not data['config'].get('preview'):
+        view.update(motion_frames=[],trace=[],screen_delta=[])
+    return json.dumps(view,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<',r'\u003c')
 
 
 def _intervals(rows):
@@ -252,11 +273,26 @@ def _markdown(info,history,rows,intervals,peaks,warnings):
     lines=[
       '# NAAC-Solver 复核报告',
       '',
-      '[打开交互式报告](Review.html)',
+      '[打开交互式报告](Review.html) · [下载完整视频]('+info['playback']['video']+') · '
+      '[逐帧图片]('+info['playback']['frame_dir']+'/)',
+      '',
+      '视频为原帧率的无标记回放。逐帧定位和红色透视层请打开网页查看。分享交互报告时请保留整个目录，包括 ReviewData.js、帧图和透视标记文件夹。',
       '',
       overview,
       '',
       scope_line]
+    coverage = info.get('coverage')
+    if coverage:
+        issues = ['{}（{}）'.format(r['label'], '、'.join(r['warnings']))
+                  for r in coverage['regions'] if r['warnings']]
+        lines += ['', '## F0 蒙皮覆盖', '',
+                  f"参与检测的主体共 {coverage['triangles']:,} 个三角面。"
+                  "在[覆盖明细](Surface.json)中查看各部位的候选材质、入选面数与绑定规则。"]
+        if coverage.get('topology'):
+            lines.append(f"拓扑分析接合了 {coverage['topology']['joined_edges']:,} 条边，"
+                         f"共使用 {coverage['ray_casts']:,} 条射线辅助选择表面。")
+        if issues:
+            lines.append('建议在 Blender 的「蒙皮绑定」中复核' + '、'.join(issues) + '。')
     initial, later = warnings['initial'], warnings['later']
     if initial or later:
         lines+=['', '## 网格警告', '']
@@ -297,7 +333,7 @@ def _markdown(info,history,rows,intervals,peaks,warnings):
         if not scan_only:
             pipe_note+='每行的「下轮求解与读写」耗时对应基于本轮结果生成下一轮候选动作的用时。'
         lines+=['',pipe_note]
-    lines+=['','各阶段的采样分项耗时记录在 [Timing.csv](Timing.csv) 中，分别统计 Blender 切帧与依赖图求值、网格读取、骨骼与相机读取以及批次间等待的时间。其中，计时器间隔包含配置的批次等待与调度开销；其余采样耗时主要来自起始检查、磁盘写入与回调处理。']
+    lines+=['','[Timing.csv](Timing.csv) 列出切帧、网格读取、骨骼与相机、批次等待等采样耗时。复查分项包括接触检测、基准匹配、穿入面积与汇总标记。累计秒按工作线程累加，不能直接与整轮用时相加。']
     if info.get('deferred_ik'):
         lines+=['',f"为保持先前已分离的跨部位接触，求解器共有 {info['deferred_ik']} 次暂缓了仅能通过同一末端 IK 控制器调整的相邻关节修正，详见 [Deferred.csv](Deferred.csv)。"]
     view=info.get('camera') or 'F0 正面正交视图'
@@ -397,6 +433,7 @@ def page_template():
 
 def publish(folder,last,*,progress=None):
     from . import playback
+    from .media import publish_media
     folder=Path(folder)
     info=load(folder/'Run.json')
     window=repair_bounds(info)
@@ -443,8 +480,9 @@ def publish(folder,last,*,progress=None):
         info['deferred_ik']=len(deferred)
         write_csv(out/'Deferred.csv','轮次|帧|同一 IK 链关节|甲|乙',deferred)
     keys=load(folder/str(best)/'Keys.json') if best else []
-    base,fit=Sample(folder/'0'),Sample(folder/str(best))
-    base.assert_same(fit)
+    base=Sample(folder/'0')
+    fit=Sample(folder/str(best)) if best else base
+    if best: base.assert_same(fit)
     if 'fingers' in info:
         digits=[index for k,index in base.tags.items() if 'Digit' in k]
         if digits:
@@ -452,6 +490,10 @@ def publish(folder,last,*,progress=None):
     cam=playback.prepare(folder,base,fit,progress)
     warnings=_warning_report(folder,out,best,cam)
     info['playback']={k:cam[k] for k in ('frames','width','height','fps','ext','renderer','seconds')}
+    info['playback']['columns']=cam.get('columns',2)
+    frames_path=folder/'Frames'
+    images=((frames_path/f"{t:06d}.{cam['ext']}").read_bytes() for t in range(base.n))
+    info['playback'].update(publish_media(out,cam,images,progress))
     info['scale']=base.scale
     if best and info['preview']:
         with np.load(folder/str(best)/'Edits.npz') as z:
@@ -494,14 +536,18 @@ def publish(folder,last,*,progress=None):
     if best:
         info['protected_frames']=load(folder/str(best)/'Protected.json')
     save(out/'Action.json',info)
+    if info.get('coverage'):
+        save(out/'Surface.json',info['coverage'])
     _csv(out,rows,intervals,history,frames,peaks,keys)
     timing_fields=('evaluate','mesh','pose_camera','between_ticks','batches','requested_wait','scheduler_overhead')
-    write_csv(out/'Timing.csv','轮次|帧数|采样总秒|切帧及依赖图秒|网格秒|骨骼及镜头秒|计时器间隔秒|批次数|请求等待秒|调度额外秒|并行复查秒|下一轮求解与读写秒|采样完成后复查秒|BVH构建累计秒|BVH更新累计秒',
+    scan_fields=('workers','initial_seconds','initial_hits','peak_records','contacts','baseline','patches','records')
+    write_csv(out/'Timing.csv','轮次|帧数|采样总秒|切帧及依赖图秒|网格秒|骨骼及镜头秒|计时器间隔秒|批次数|请求等待秒|调度额外秒|并行复查秒|下一轮求解与读写秒|采样完成后复查秒|BVH构建累计秒|BVH更新累计秒|复查线程数|F0检测秒|F0命中数|单帧返回记录峰值|接触检测累计秒|基准匹配累计秒|穿入面积累计秒|汇总及标记累计秒',
               ([s['step'],s['samples'],s['capture_seconds'],
                 *(s['capture_detail'][k] for k in timing_fields),
                 s['scan_seconds'],s['solve_seconds'],s['review_tail_seconds'],
                 *[sum(s['bvh'][prefix+key] for prefix in ('','area_'))/1.e9
-                  for key in ('build_ns','refit_ns')]] for s in history))
+                  for key in ('build_ns','refit_ns')],
+                *(s.get('scan_detail',{}).get(k) for k in scan_fields)] for s in history))
     by_frame=[[] for _ in original]
     for e in rows: by_frame[e['frame']].append(e)
     plot=[[max((v['area']*.01 for v in frame.values() if v['policy']=='strict'),default=0.)
@@ -521,8 +567,8 @@ def publish(folder,last,*,progress=None):
         save(out/(which+'.json'),dict(pairs=load(folder/str(i)/'Pairs.json'),
              patches=load(folder/str(i)/'Patches.json')))
     page=page_template()
-    payload=json.dumps(data,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<',r'\u003c')
-    playback.render_page(folder,out/'Review.html',page,payload,base,fit,cam,progress)
+    playback.render_page(out/'Review.html',page,viewer_payload(data),
+                         playback.overlay_frames(base,fit,cam,progress),base.n)
     (out/'Credits.txt').write_text(CREDIT+'\n',encoding='utf8')
     (out/'README.md').write_text(_markdown(info,history,rows,intervals,peaks,warnings)
                                  +'\n## 求解器署名\n\n'+CREDIT+'\n',encoding='utf8')

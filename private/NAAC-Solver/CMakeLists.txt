@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-NGPL-3.0
 cmake_minimum_required(VERSION 3.21)
-project(NAAC-Solver VERSION 0.9.3 LANGUAGES CXX)
+project(NAAC-Solver VERSION 0.9.5 LANGUAGES CXX)
 
 add_library(naac SHARED
     native/Contact.cpp

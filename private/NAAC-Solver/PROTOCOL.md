@@ -12,12 +12,14 @@ Each job uses its own isolated directory. File paths may contain spaces and Unic
 
 ### Subcommands
 
-- **`check`**: Prints JSON reporting the solver version, protocol version, and native library ABI (`0.9.3` uses protocol `3` and ABI `4`).
+- **`check`**: Prints JSON reporting the solver version, protocol version, and native library ABI (`0.9.5` uses protocol `3` and ABI `4`).
 - **`skin-check <Capture> [--candidate <OtherCapture>]`**: Compares CPU linear blend skinning against Blender's actual evaluated meshes. By default, predicts every frame from F0; when `--candidate` is supplied, predicts each candidate frame from the corresponding frame of the original capture. Prints RMSE and peak error (mm), unbound vertex count, skin limits, and estimated time per frame. Read-only diagnostic tool.
 - **`inspect <Frame.npz> <Frame.json>`**: Reads F0 and optionally a second pose, writing intersecting faces and proximity groups to `Frame.json`. Required keys: `positions`, `faces`, `weld`, `regions`, `objects`, `triangle_ids`. Two-frame requests must also supply `frame`, `subframe`, `scale`, `bones`, `aliases`, `control_roles`, `parents`, `pose`, and `basis`.
 - **`analyze <Capture> [--motion-start 1]`**: Generates `Recheck/` tables from a completed capture directory. Optional flags: `--save-hits`, `--spacing 1.35`, `--threshold 0`, `--workers 6`, and `--no-priority` (when no armature is present).
 - **`solve <Job> --pass <N> [--stream]`**: Inspects `<Job>/<N>` and generates next-pass edits according to `Run.json`. The caller applies those edits to a fresh copy of the original action, evaluates the new action, and writes the resulting capture to `<Job>/<N+1>`, incrementing `<N>` until `Metrics.json` reports `"next": false`.
 - **`report <Job> --pass <N>`**: Builds the offline report for the last fully verified pass `N`. Renders software preview playback by default, or reuses existing `Camera.json` and `Frames/` if provided.
+
+The report directory holds independent images under `Frames/` and a full movie (`Playback.webm` for VP8 WebP or `Playback.mov` for PNG). `Action.json.playback` records `frame_dir`, `video`, and `columns` (one or two). Paths are relative to the report. `Review.html` loads `ReviewData.js` and chunks of vector marks in `Overlays/` locally. A repeated export may select distinct subdirectory names. Keep the directory intact when distributing the interactive viewer.
 
 ## Capture Format (v3)
 

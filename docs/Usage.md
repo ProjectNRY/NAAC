@@ -12,15 +12,15 @@ Each release provides two cross-platform ZIP packages shared by Windows x64 and 
 
 | Package | Contents |
 | --- | --- |
-| `NAAC-Plugin-0.9.3.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
-| `NAAC-Solver-0.9.3.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
+| `NAAC-Plugin-0.9.5.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
+| `NAAC-Solver-0.9.5.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
 
 ### Installation Steps
 
 1. In Blender 4.4 or newer, install and enable **MMD Tools**.
-2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.3.zip`, and enable the add-on.
+2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.5.zip`, and enable the add-on.
    - With only NAAC-Plugin installed, you can check body scope, export captures, and reconstruct actions from existing reports under **Tools** (`工具`).
-3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.3.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
+3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.5.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
 4. In either the add-on preferences or the sidebar's **Solver** (`求解器`) field, select `NAACSolver.py`. The solver automatically loads `NAACSolver.dll` on Windows or `NAACSolver.so` on Linux using Blender's bundled Python and NumPy.
 
 If your installation package already bundles `live_nyirusu_naac/NAACSolver/NAACSolver.py` (for example, a merged package built with `tools/merge.py`), skip steps 3–4 and leave the solver path empty for automatic detection. A manually configured path always takes precedence; clearing it restores automatic lookup.
@@ -37,6 +37,16 @@ Before upgrading, stop or finish any active job, close and restart Blender, and 
 2. Place the neutral reference pose at **frame 0 (F0)** and ensure an editable active action slot is bound to the armature.
 3. Switch to **Object Mode** and pause timeline playback.
 4. Press `N` in the 3D Viewport to open the **NAAC-Plugin** sidebar. If multiple characters exist in the scene, select the target **Armature** (`骨架`), and set the **Report Directory** (`报告目录`).
+
+### Review the skin selection first
+
+Open **Surface bindings** (`蒙皮绑定`) and click **Check F0 coverage** (`检查 F0 覆盖`). This works without a solver or active action. Expand **All regions** (`全部部位覆盖`) to see triangle and cross-section counts for all 15 regions. Pick a region to inspect its bones and material slots.
+
+- For a missing forearm, choose the affected side and click **Add** (`补选`) beside the material. If both arms share one material, change the target to **Both arms** (`双臂`). Hands have a separate **Both hands** (`双手`) target. To include seams crossing into the torso, use **All regions** (`全部部位`) with **Add**.
+- **Exclude** (`排除`) removes an unwanted layer. **Replace** (`替换`) clears the base selection for a region. To add a face while retaining the neck, use **Add** since both belong to the same region.
+- If one material covers both clothes and skin, create a vertex group on the mesh. Use **Add rule** (`添加蒙皮规则`) to choose the mesh, region and vertex group. If the original weights give the wrong region, select one region and turn on **Assign entire selection** (`整片归入所选部位`).
+
+Check F0 coverage again after editing. Rules persist on the armature when the project is saved and can be disabled individually. For recognition issues, use **Export last coverage** (`导出上次覆盖明细`) to share `Surface.json`. A full scan also writes the file to the report directory. The **F0 coverage** section of the report lists the materials actually used.
 
 ### Repair Range (`修正范围`)
 
@@ -68,8 +78,9 @@ Saving the project, loading another `.blend` file, or disabling the add-on termi
   - **Check Body Scope** (`检查主体范围`): Locally verifies the armature, anatomical regions, and body mesh size without invoking the solver.
   - **Inspect Current Frame** (`检查当前帧`) / **Inspect F0** (`检查 F0`): Runs a single-frame collision check without modifying the model or action.
   - **Export Sample** (`导出采样`): Evaluates and exports mesh/skeleton capture data for standalone solver analysis without running collision checks.
+  - **Export Last Report** (`导出最后一次报告`) saves the current project's most recent completed report, including images, video, and archived actions, as a ZIP beside its `Run_…` folder. Windows Explorer opens with the ZIP selected. Extract the entire archive before opening `Review.html`.
   - **Rebuild from Report** (`从报告重建`): Reconstructs a repaired action copy from a verified `Repair.npz`. Keep `Action.json` in the same folder and ensure the matching original action is active on the target armature.
-- **Open Report** (`打开报告`): Opens `Review.html` in your default browser. Playback frames and analysis data are embedded in the page, while downloadable files such as `Actions.blend` (importable in Blender via **File → Append**) and CSV tables remain in the same folder.
+- **Open Report** (`打开报告`) opens `Review.html` in your default browser. Keep the entire report folder together when moving or sharing it. Extract it before opening the page. The offline viewer reads the index from `ReviewData.js` and loads images from `Frames/` and overlay geometry from `Overlays/` on demand. Import actions from `Actions.blend` with Blender’s **File → Append**.
 
 ## Settings and Advanced Options
 
@@ -116,7 +127,8 @@ In `Review.html`, expand **Mesh warnings** (`网格警告`), choose a region, an
 - **Filtering and metadata**: Filter by **New Clipping** (`新增穿模`) to inspect intersections introduced after repair. Run parameters appear under **Run Log** (`运行记录`), and info icons beside each control explain metric definitions and usage.
 - **Contact Details** (`碰撞明细`): By default, displays pending clipping and danger-proximity items from the final pass, and can be switched to the original action or any intermediate pass. When **Pending Only** (`只看待复核`) is checked, consecutive frames of the same severity on the same region pair are merged into one segment, represented by the frame with the largest penetration area or smallest separation gap. Enter a frame number to inspect a single frame in detail. The **Attempted Passes** (`尝试轮次`) column shows when the solver attempted to fix a pair; whether risk remains is always determined by full re-evaluation.
 - **Motion Deviation** (`动作偏移`): Compares the original and final actions frame by frame. By default, it highlights frames where maximum joint displacement is ≥ 5 cm or maximum local bone rotation is ≥ 30°, merging consecutive hits and seeking playback to each segment's peak frame. Uncheck **Merge Consecutive Frames** (`合并连续帧`) for frame-by-frame inspection. Both thresholds can be adjusted or independently disabled, and **Reset** (`重置`) restores defaults. Click a row's info button to view individual joint and control-bone values. Playback deviation markers inherit these filter thresholds without changing the motion or solver settings.
-- **Export Video** (`导出视频`): Renders a local side-by-side comparison video in the browser at the original frame rate for the full clip, current segment, or a custom inclusive frame range. The red overlay follows the playback toggle by default, and version/frame labels can be turned off. MP4 (H.264) is selected by default when supported by the browser, with WebM available as an alternative. Comparison video export is unavailable for **Scan Only** reports.
+- **Images and video** are saved with every report. The full movie uses the original frame rate without labels or overlays. WebP frames produce `Playback.webm`. The PNG fallback produces `Playback.mov`. **Scan Only** renders the original once. Comparison reports show both actions side by side. Use the files directly or select the movie or the current image under **Download**.
+- **Export Video** (`导出视频`) in comparison reports lets you choose the full clip, the current segment or an inclusive frame range and add the red overlay, labels and frame numbers. Supported browsers can encode H.264 MP4 or WebM. For custom exports from a local page, select the report’s frame folder to grant local read access. The ready-made movie can be downloaded directly.
 
 ## Repair Behavior and Limitations
 

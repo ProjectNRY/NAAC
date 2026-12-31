@@ -2,7 +2,7 @@
 
 English | [简体中文](Reference.zh-CN.md)
 
-This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.3.
+This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.5.
 
 ## Module and Operator Naming
 
@@ -49,6 +49,8 @@ Intra-hand finger compression is reported separately because whole-arm motion ca
 | File(s) | Purpose |
 | --- | --- |
 | `Review.html`, `README.md` | Interactive offline side-by-side playback with red X-ray overlay, per-pass summaries, penetration-area curves, risk filters, and displacement/jerk rankings |
+| `Frames/`, `Playback.webm` or `Playback.mov` | F0 starts at `000000.webp` or `000000.png`. The full movie reuses the VP8 or PNG frames at the original frame rate |
+| `ReviewData.js`, `Overlays/` | Offline index and vector overlay chunks of 32 frames each. Keep the whole directory together when sharing the viewer |
 | `Actions.blend` | Archived original and retained repaired actions, ready to append individually to the target armature in Blender |
 | `Review.csv`, `Motion.csv`, `Motion.json` | World-space joint displacements, local control-bone rotations, and first/second finite differences of displacement relative to the original action, helping humans or automated agents locate noteworthy motion edits |
 | `Contacts.csv`, `Intervals.csv` | Frame-by-frame and region-pair before/after comparisons, anatomical graph distances, handling statuses, contiguous intervals, and representative frames |
@@ -115,7 +117,8 @@ repair.start(bpy.context, directory, repair_start=620, repair_end=621)
 
 - `Action.json` records active range bounds along with startup, scene-duplication, detection/repair, and report generation timings.
 - In `Timing.csv`, the post-sampling review column (`采样完成后复查秒`) measures elapsed time from publication of the final sampling batch to completion of review.
-- BVH build and update timings are summed across worker threads (thread-seconds) and cannot be added directly to wall-clock durations.
+- `Timing.csv` also lists worker count, F0 detection time and hits, and the peak record count returned for one frame. Contact detection, baseline matching, patch measurement, summary/markers and BVH build/refit times are summed across workers. BVH times overlap their respective processing stages. These sums cannot be added directly to wall time.
+- Workers use growable result buffers. Within one reporting region the solver retains the closest gap and the evidence needed to classify repeated F0 contacts. Once it finds a new internal crossing, only the remaining intersections matter for that region. Cross-region contacts, F0 and individual frame inspection retain the full search.
 - `Iterations.csv` reports whole-motion counts (starting from `motion_start`), selected-range counts, and outside-range counts simultaneously. `Contacts.csv` retains all frames, whereas `Remaining.csv` lists only pending risks inside the selected range.
 
 ## Single-Frame, Batch Capture, and Offline Analysis
@@ -141,19 +144,33 @@ NAAC first maps deform bones by their original PMX names in MMD Tools (`mmd_bone
 
 Deform weights partition the body surface into **15 anatomical regions**: head/neck, torso, pelvis/hip, and left/right upper arm, forearm, hand, thigh, shin, and foot.
 
-Automatic selection processes meshes bound to the target armature in this order.
+### Automatic selection and coverage
 
-1. Sum the deform weights of each triangle's three vertices by region and choose the highest total. Both legs can share a material.
-2. Identify known skin surfaces by material name, including split names such as `肌足.L`. Exclude remaining materials whose names indicate footwear, clothing, hair, or accessories.
-3. If known skin covers only part of the body, examine unknown material slots containing missing regions. A candidate island must supply a missing region and share at least two edges with known skin. Seam matching uses a 0.005 mm tolerance in world space and can cross object boundaries. Matching weights, a single point, or a single edge alone cannot qualify an island.
-4. Keep the main connected surface by area for each region and require all 15 regions. Errors distinguish missing weighted triangles from weighted regions with no confirmed skin.
+1. At F0, sum the three vertices' deform weights per anatomical region and assign the triangle to the strongest region. Retain the fraction of weight from directly identified bones to distinguish those from helpers that inherited a region.
+2. Match seams within 0.005 mm in world space. Remove duplicate triangles within each region before counting edge incidence. Follow edges shared by exactly two consistently wound faces. A single vertex, an open edge or a fan does not connect two patches. Across objects or material slots, require at least two paired edges and check normal continuity and direct bone support.
+3. Prefer sheets connected to the trunk and adjacent regions. Measure the remaining border length relative to surface area to avoid penalizing finer tessellation. At nine planes along each bone segment, intersect triangles with the plane and measure the directions covered by the resulting line segments out of 16 possible directions. Material names and opacity provide weak hints.
+4. When multiple plausible sheets can affect the choice, cast up to 9 × 16 outward rays using one BVH for that region. The fraction of first hits and the number of sections wrapped by each sheet provide an additional score. Disconnected pieces that cover additional bands of a limb with little overlap can be included. Regions replaced by manual bindings skip ray weighting.
+5. Aggregate coverage again after applying manual bindings. Four or more covered directions count as a covered section. Warn if fewer than five sections are covered, the middle three sections are all uncovered, or the total directional coverage is below 28%. The head check starts at the head pivot so that neck fragments alone cannot pass it. Missing axes and close layer scores also prompt review.
+6. Coverage warnings allow processing to continue. If a required region has no triangles, motion scanning stops and the inspector remains available. Check the selection manually where clothing exactly coincides with skin or the underlying body was removed. Each task reuses the F0 selection for subsequent frames and repair passes.
 
-If no skin material is recognized or separate surfaces cannot be confirmed by their seams, specify the scope explicitly.
 
-1. **Armature custom property (`BodyCollisionScope`)**: Add a string custom property named `BodyCollisionScope` on the armature object containing JSON rules, such as `{"MeshName":{"slots":[0,1]}}` (0-based material slot indices) or `{"MeshName":{"all":true}}`.
-2. **Vertex group (`CollisionBody`)**: Create a vertex group named `CollisionBody` only on body meshes; triangles whose three vertices all have weights ≥ 0.5 are included.
+### Manual bindings and legacy scopes
 
-Explicit scope replaces automatic selection. Vertex groups and `{"MeshName":{"all":true}}` include all specified faces directly, whereas rules specifying only material `slots` still perform connected-component filtering.
+Rules in **Surface bindings** (`蒙皮绑定`) are stored on the armature object. Choose one region, both arms, both hands, both legs and feet, or all regions. Select a material, a vertex group (all three vertices must reach the specified threshold), or an entire mesh. Region filters follow the weights. For a single region, **Assign entire selection** (`整片归入所选部位`) overrides the collision label without editing deform weights or controls.
+
+**Replace** clears the base selection for the target region. All **Add** and **Replace** selections are combined, followed by **Exclude**. Manual inclusions bypass island filtering. If both arms share a material, limit the rule to one side or use a separate vertex group.
+
+The following legacy scopes still replace the automatic base selection. Panel rules can refine that base.
+
+1. Set the armature custom property `BodyCollisionScope` to a JSON string such as `{"MeshName":{"slots":[0,1]}}` (zero-based slots) or `{"MeshName":{"all":true}}`. Slot-only rules retain the main connected component for each region.
+2. When that property is absent, the `CollisionBody` vertex group includes triangles with all three vertex weights ≥ 0.5. Group and whole-object scopes include the selected faces directly.
+
+`Surface.json` contains bone names, candidate slots, selected triangle counts, areas, section coverage and manual rules. Export a snapshot with **Surface bindings → Export last coverage** (`蒙皮绑定 → 导出上次覆盖明细`) or find it in the report directory.
+
+- `topology` describes candidate edges and islands after duplicate removal. `sources` lists duplicates, joined edges and first hits per material slot. A region can be selected without casting any rays.
+- `regions[].selection` records the initial selection method and ray count per region. `regions[].sections` contains final directional coverage per plane. `ray_casts` is the total number of rays actually cast.
+- `timing_ms.selection` covers the whole F0 selection and coverage check, including bone, mesh and weight reads. Its subtotals `topology`, `sections` and `rays` measure topology processing, section construction and ray weighting (including BVH construction). They do not include every operation.
+
 
 ## Measurement Semantics and Limitations
 

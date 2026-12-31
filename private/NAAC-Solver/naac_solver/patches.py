@@ -168,6 +168,10 @@ class PatchMap:
                        for a in self.names]
         core()
 
+    def matches_joints(self, full):
+        """Check the complete pose track without rebuilding identical F0 shells."""
+        return self._joint_table(full).keys()==self.joints.keys()
+
     def _joint_table(self,joint_source=None,provisional=False):
         d=self.d if joint_source is None else joint_source
         result={}

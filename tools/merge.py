@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import time
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 
@@ -61,7 +62,7 @@ def merge(folder, version):
             raise ValueError("请在输入目录放入一对发布包，或用 --version 指定版本")
         version = candidates[0].stem.removeprefix("NAAC-Plugin-")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("版本号格式应为 0.9.3")
+        raise ValueError("版本号格式应为 0.9.5")
 
     plugin = read_zip(folder / f"NAAC-Plugin-{version}.zip", ADDON)
     solver = read_zip(folder / f"NAAC-Solver-{version}.zip", SOLVER)
@@ -85,6 +86,8 @@ def merge(folder, version):
 
     output = folder / "full" / f"NAAC-Full-{version}.zip"
     output.parent.mkdir(exist_ok=True)
+    # 覆盖安装时，给合并包中的 Python 文件使用本次打包时间，避免命中旧版 .pyc。
+    built_at = time.localtime()[:6]
     with staging(output.parent) as temp:
         pending = temp / output.name
         with ZipFile(pending, "w") as archive:
@@ -92,7 +95,7 @@ def merge(folder, version):
             archive.mkdir(ADDON + SOLVER)
             for prefix, files in (("", plugin), (ADDON, solver)):
                 for name, data in files.items():
-                    item = ZipInfo(prefix + name)
+                    item = ZipInfo(prefix + name, built_at)
                     item.external_attr = 0o100644 << 16
                     archive.writestr(item, data, compress_type=ZIP_DEFLATED, compresslevel=9)
         digest = sha256(pending.read_bytes()).hexdigest()
@@ -107,7 +110,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path(__file__).resolve().parents[1] / "dist",
                         help="两个 ZIP 所在目录，默认使用仓库的 dist/")
-    parser.add_argument("--version", help="目录中有多个版本时指定，例如 0.9.3")
+    parser.add_argument("--version", help="目录中有多个版本时指定，例如 0.9.5")
     args = parser.parse_args()
     try:
         print(merge(args.dir.resolve(), args.version))

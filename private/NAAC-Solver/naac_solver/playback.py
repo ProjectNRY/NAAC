@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: LicenseRef-NGPL-3.0
-"""Build a self-contained, frame-addressable review without a web server."""
+"""Prepare an offline review with frame files, a movie and vector overlays."""
 import base64
+from itertools import islice
 import json
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 import zlib
 
 import numpy as np
@@ -22,14 +24,14 @@ def camera(a,b):
     a.assert_same(b)
     basis=frontal_basis(a)
     bounds=[]
-    for data in (a,b):
+    for data in ((a,) if a is b else (a,b)):
         span=[]
         for t in range(data.n):
             p=data.x[t]@basis.T
             span.append((p.min(0),p.max(0)))
         bounds.append(np.asarray(span))
-    lo=np.minimum(bounds[0][:,0],bounds[1][:,0])
-    hi=np.maximum(bounds[0][:,1],bounds[1][:,1])
+    lo=np.minimum(bounds[0][:,0],bounds[-1][:,0])
+    hi=np.maximum(bounds[0][:,1],bounds[-1][:,1])
     reach=(hi-lo).max(0)
     total=hi.max(0)-lo.min(0)
     # Allow normal jumps and floorwork to remain in the same world framing.
@@ -44,8 +46,9 @@ def camera(a,b):
             smoothed=np.convolve(track,filt/filt.sum(),mode='valid')
             centre[:,axis]=np.clip(smoothed,hi[:,axis]-budget,lo[:,axis]+budget)
     centre[:,1]=(lo[:,1]+hi[:,1])*.5
+    columns=1 if a is b else 2
     return dict(basis=basis.tolist(),centres=centre.tolist(),scale=float(scale),
-                width=WIDTH,height=HEIGHT,frames=a.n,fps=a.fps)
+                width=columns*WIDTH//2,height=HEIGHT,frames=a.n,fps=a.fps,columns=columns)
 
 
 class Projection:
@@ -54,15 +57,16 @@ class Projection:
         self.center=np.array(cam['centres'])*cam['scale']
         self.w=cam['width']
         self.h=cam['height']
+        self.columns=cam.get('columns',2)
 
     def mesh(self,points,t,side):
         p=points@self.matrix.T-self.center[t]
-        p[:,0]+=(side-.5)*self.w/2
+        p[:,0]+=(side+.5)*self.w/self.columns-self.w/2
         return p
 
     def screen(self,points,t,side):
         p=points@self.matrix[[0,2]].T-self.center[t,[0,2]]
-        p[...,0]+=(side+.5)*self.w/2
+        p[...,0]+=(side+.5)*self.w/self.columns
         p[...,1]=self.h*.5-p[...,1]
         return np.rint(p*16).clip(0,65535).astype('<u2')
 
@@ -153,32 +157,47 @@ class Writer:
                     raise RuntimeError(f'回放缺失 F{t}')
 
 
-def render_page(folder,target,page,payload,a,b,cam,progress):
-    """Write Base64 frames incrementally, then atomically replace the old report."""
-    part=target.with_suffix('.html.tmp')
-    if page.count('__FRAMES__')!=1 or page.count('__DATA__')!=1:
-        raise ValueError('回放和报告模板缺少唯一数据占位符')
-    before,after=page.split('__FRAMES__')
-    image_root=folder/'Frames'
+def render_page(target,page,payload,overlays,count):
+    """Classic script sidecars work on file:// without fetching local JSON."""
+    stride=32
+    overlays=iter(overlays)
+    with TemporaryDirectory(dir=target.parent,prefix='.viewer-') as scratch:
+        stage=Path(scratch)
+        destination=target.parent/'Overlays'
+        if destination.exists():
+            destination=target.parent/('Overlays-'+stage.name.removeprefix('.viewer-'))
+        chunks=stage/'Overlays'
+        chunks.mkdir()
+        for first in range(0,count,stride):
+            rows=list(islice(overlays,stride))
+            if len(rows)!=min(stride,count-first):
+                raise ValueError(f'回放透视数据不完整 F{first}')
+            script='document.currentScript.naac='+json.dumps(rows,separators=(',',':'))+';\n'
+            (chunks/f'{first:06d}.js').write_text(script,encoding='utf8')
+        with (stage/'ReviewData.js').open('w',encoding='utf8',newline='') as f:
+            f.write('window.NAAC_REPORT=')
+            f.write(payload)
+            f.write(';\nwindow.NAAC_OVERLAYS=')
+            json.dump(dict(folder=destination.name,stride=stride),f)
+            f.write(';\n')
+        (stage/target.name).write_text(page,encoding='utf8')
+        chunks.replace(destination)
+        (stage/'ReviewData.js').replace(target.with_name('ReviewData.js'))
+        (stage/target.name).replace(target)
+
+
+def overlay_frames(a,b,cam,progress):
+    """Only vector coordinates go into the data sidecar, never image bytes."""
     projection=Projection(cam)
-    layers=[Overlay(s.src) for s in (a,b)]
-    with part.open('w',encoding='utf8',newline='') as f:
-        f.write(before.replace('__DATA__',payload))
-        f.write('[')
-        for t in range(a.n):
-            pic=(image_root/f"{t:06d}.{cam['ext']}").read_bytes()
-            if cam['ext']=='webp' and (pic[:4]!=b'RIFF' or pic[8:12]!=b'WEBP'):
-                raise ValueError(f'回放画面无法解码 F{t}')
-            if t: f.write(',')
-            record=[b64(pic)]
-            for side,data in enumerate((a,b)):
-                record.extend(marks(projection,data,layers[side],t,side))
-            f.write(json.dumps(record,separators=(',',':')))
-            if progress and (t%35==0 or t==a.n-1):
-                progress('合成回放',t+1,a.n)
-        f.write(']')
-        f.write(after.replace('__DATA__',payload))
-    part.replace(target)
+    samples=(a,) if a is b else (a,b)
+    layers=[Overlay(s.src) for s in samples]
+    for t in range(a.n):
+        record=[]
+        for side,data in enumerate(samples):
+            record.extend(marks(projection,data,layers[side],t,side))
+        if progress and (t%35==0 or t==a.n-1):
+            progress('整理透视标记',t+1,a.n)
+        yield record
 
 
 def software(root,before,after,progress=None,*,png=False):
@@ -197,7 +216,7 @@ def software(root,before,after,progress=None,*,png=False):
         for t in range(before.n):
             rgb=np.empty((proj.h,proj.w,3),'u1')
             rgb[:]=[50,57,68]
-            for j,d in enumerate((before,after)):
+            for j,d in enumerate((before,after)[:proj.columns]):
                 p=np.ascontiguousarray(proj.mesh(d.x[t],t,j),dtype='f8')
                 p[:,0]+=proj.w*.5
                 p[:,2]=proj.h*.5-p[:,2]
@@ -205,7 +224,8 @@ def software(root,before,after,progress=None,*,png=False):
                 if p.shape!=(len(p),3) or f.shape!=(len(f),3): raise ValueError('人台采样维度错误')
                 code=call(proj.w,proj.h,len(p),len(f),p.ctypes.data,f.ctypes.data,rgb.ctypes.data)
                 if code: raise RuntimeError(f'回放网格错误 {code}，F{t}')
-            rgb[:,proj.w//2-1:proj.w//2+1]=[29,36,46]
+            if proj.columns==2:
+                rgb[:,proj.w//2-1:proj.w//2+1]=[29,36,46]
             writer.write(rgb)
             if progress and (t%10==0 or t==before.n-1):progress('制作网格回放',t+1,before.n)
         writer.close()

@@ -22,8 +22,33 @@ def _core():
             raise RuntimeError("碰撞模块版本不匹配，请重新构建")
         lib.cc_pairs.restype = ct.c_int
         lib.cc_pairs.argtypes = [ct.c_int] * 4 + [ct.c_double] + [ct.c_void_p] * 8 + [ct.c_int, ct.c_int, ct.c_void_p]
+        if hasattr(lib, 'cc_pairs_view'):
+            lib.cc_pairs_view.restype = ct.c_int
+            lib.cc_pairs_view.argtypes = ([ct.c_int]*4 + [ct.c_double] + [ct.c_void_p]*7 +
+                [ct.POINTER(ct.c_void_p), ct.c_int, ct.c_void_p,
+                 ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int])
         _LIB = lib
-    return _LIB.cc_pairs
+    return _LIB
+
+
+def _pair_keys(hits, count):
+    i, j = hits['i'], hits['j']
+    return np.minimum(i, j).astype(np.int64)*count + np.maximum(i, j)
+
+
+def _same_table(a, b):
+    # Constant captures broadcast the exact same rows over the whole action.
+    return a is b or (a.ctypes.data == b.ctypes.data and a.strides == b.strides
+                      and a.shape == b.shape and a.dtype == b.dtype)
+
+
+def _gap_units(gaps):
+    """Match round(float(mm), 5), including representational half-way cases."""
+    scaled = gaps*100000.
+    units = np.rint(scaled)
+    for i in np.flatnonzero(np.abs(units-scaled) == .5):
+        units[i] = round(round(float(gaps[i]), 5)*100000.)
+    return units
 
 
 def crossing_locations(hits, regions, surface):
@@ -57,28 +82,33 @@ class BaselineCrossings:
         self.faces = faces
         self.regions = regions
         cuts = hits[hits['length'] > 0]
-        keys = self._keys(cuts)
+        keys = _pair_keys(cuts, len(faces))
         order = np.argsort(keys)
         self.keys = keys[order]
         self.lengths = cuts['length'][order]
-
-    def _keys(self, hits):
-        i, j = hits['i'], hits['j']
-        return np.minimum(i, j).astype(np.int64) * len(self.faces) + np.maximum(i, j)
 
     def select(self, frame, faces, raw):
         """Remove repeats before measuring patches. Keep new hits on either face."""
         reference = np.zeros(len(raw), dtype=np.float64)
         if len(self.keys):
-            keys = self._keys(raw)
-            pos = np.minimum(np.searchsorted(self.keys, keys), len(self.keys) - 1)
-            matched = np.flatnonzero(self.keys[pos] == keys)
+            keys = _pair_keys(raw, len(self.faces))
+            # Native contacts are in (i,j) order. Probe the smaller F0 set
+            # when a dense region contributes thousands of clearance rows.
+            if len(keys)>len(self.keys) and np.all(keys[1:]>keys[:-1]):
+                pos = np.minimum(np.searchsorted(keys, self.keys), len(keys)-1)
+                source = np.flatnonzero(keys[pos] == self.keys)
+                matched = pos[source]
+            else:
+                pos = np.minimum(np.searchsorted(self.keys, keys), len(self.keys)-1)
+                matched = np.flatnonzero(self.keys[pos] == keys)
+                source = pos[matched]
             # A polygon can change its triangulation without changing slot IDs.
-            for side in ('i', 'j'):
-                ids = raw[side][matched]
-                same = np.all(np.sort(faces[ids], axis=1) == np.sort(self.faces[ids], axis=1), axis=1)
-                matched = matched[same]
-            reference[matched] = self.lengths[pos[matched]]
+            if not _same_table(faces, self.faces):
+                for side in ('i', 'j'):
+                    ids = raw[side][matched]
+                    same = np.all(np.sort(faces[ids], axis=1) == np.sort(self.faces[ids], axis=1), axis=1)
+                    matched, source = matched[same], source[same]
+            reference[matched] = self.lengths[source]
         # Never move the rig to correct an existing model defect, even if its
         # intersection length grows. Growth is a warning, not a repair target.
         muted = reference > 0
@@ -128,28 +158,33 @@ class StaticNear:
     tessellation keeps the entire warning visible. Never filter intersections.
     """
     def __init__(self, faces, hits):
-        self.gaps = {}
-        self.triangles = {}
-        for h in hits[(hits['length'] <= 0) & (hits['d'] < 2.)]:
-            key = tuple(sorted((int(h['i']), int(h['j']))))
-            self.gaps[key] = min(float(h['d']), self.gaps.get(key, 2.))
-            for index in key:
-                self.triangles[index] = tuple(sorted(faces[index]))
+        self.faces = faces
+        close = hits[(hits['length'] <= 0) & (hits['d'] < 2.)]
+        keys = _pair_keys(close, len(faces))
+        if len(keys)<2 or np.all(keys[1:] > keys[:-1]):
+            self.keys = keys
+            self.gaps = _gap_units(close['d'])
+        else:
+            self.keys, index = np.unique(keys, return_inverse=True)
+            gaps = np.full(len(self.keys), 2.)
+            np.minimum.at(gaps, index.ravel(), close['d'])
+            self.gaps = _gap_units(gaps)
 
     def repeats(self, faces, hits):
-        if not self.gaps or (hits['length'] > 0).any():
+        if not len(self.keys) or (hits['length'] > 0).any():
             return False
-        close = hits[hits['d'] < 2.]
-        if not len(close):
+        close = hits['d'] < 2.
+        if not close.any():
             return False
-        for h in close:
-            key = tuple(sorted((int(h['i']), int(h['j']))))
-            gap = self.gaps.get(key)
-            # Exported clearances use five decimal places in millimetres.
-            if gap is None or round(float(h['d']), 5) < round(gap, 5):
-                return False
-            if any(tuple(sorted(faces[i])) != self.triangles[i] for i in key):
-                return False
+        keys = _pair_keys(hits, len(self.faces))[close]
+        pos = np.searchsorted(self.keys, keys)
+        if pos.max() == len(self.keys) or np.any(self.keys[pos] != keys):
+            return False
+        if np.any(_gap_units(hits['d'][close]) < self.gaps[pos]):
+            return False
+        if not _same_table(faces, self.faces):
+            ids = np.unique(np.r_[hits['i'][close], hits['j'][close]])
+            return np.array_equal(np.sort(faces[ids], axis=1),np.sort(self.faces[ids], axis=1))
         return True
 
 
@@ -157,7 +192,9 @@ class Detector:
     """Only the topology of the neutral frame is used to identify neighbours."""
 
     def __init__(self, faces, weld, regions):
-        self.call = _core()
+        lib = _core()
+        self.call = lib.cc_pairs
+        self.buffered = getattr(lib, 'cc_pairs_view', None)
         self.reuse = os.environ.get("NAAC_BVH_REBUILD") != "1"
         self.local = local()
         self.weld = np.ascontiguousarray(weld, dtype=np.int32)
@@ -178,23 +215,40 @@ class Detector:
         # Only clearances require opposing, locally non-adjacent surfaces.
         self.policy = np.full((self.n, self.n), 2, np.uint8)
 
-    def contacts(self, positions, faces, radius=5.0):
+    def contacts(self, positions, faces, radius=5.0, *, motion_keys=None):
         p = np.ascontiguousarray(positions, dtype=np.float64)
         f = np.ascontiguousarray(faces, dtype=np.int32)
         if p.shape != (len(self.weld), 3) or f.shape != (len(self.ids), 3):
             raise ValueError("网格采样与基准不匹配")
-        size = 16384
         stats = np.zeros(6, np.uint64)
         self.local.stats = stats
+        ptrs = [v.ctypes.data for v in (p, f, self.weld, self.ind, self.edges, self.ids, self.policy)]
+        args = (len(p), len(f), len(self.edges), self.n, radius, *ptrs)
+        if self.buffered is not None:
+            view = ct.c_void_p()
+            bounds = (None, -1, None, 0)
+            if motion_keys is not None:
+                cuts, near = (np.ascontiguousarray(keys, dtype=np.int64).ravel() for keys in motion_keys)
+                bounds = (cuts.ctypes.data, len(cuts), near.ctypes.data, len(near))
+            n = self.buffered(*args, ct.byref(view), self.reuse, stats.ctypes.data, *bounds)
+            if n < 0 or (n and not view.value):
+                raise ValueError(f"无效几何数据或索引，检测终止 ({n})")
+            # The native view expires at the next contact query on this
+            # thread. Own the records, including F0 and retained CLI results.
+            hits = np.empty(n, dtype=_HIT)
+            if n:
+                ct.memmove(hits.ctypes.data, view, hits.nbytes)
+            return hits
+        # An earlier ABI 4 library still accepts the caller-owned buffer.
+        size = getattr(self.local, 'capacity', max(16384, len(f)))
         while True:
             hits = np.empty(size, dtype=_HIT)
-            ptrs = [v.ctypes.data for v in (p, f, self.weld, self.ind, self.edges, self.ids, self.policy, hits)]
-            n = self.call(len(p), len(f), len(self.edges), self.n, radius, *ptrs, size, self.reuse, stats.ctypes.data)
+            n = self.call(*args, hits.ctypes.data, size, self.reuse, stats.ctypes.data)
             if n < 0:
                 raise ValueError(f"无效几何数据或索引，检测终止 ({n})")
             if n <= size:
                 return hits[:n]
-            size = n
+            size = self.local.capacity = n + n//4
 
     def scan(self, positions, faces, frame, objects, indices, *, save_hits=None, with_hits=False,
              reference=None):

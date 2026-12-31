@@ -6,14 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .mmd_surface import BodySurface, seam_ids
+from .mmd_surface import BodySurface
 from . import bridge
 from .naac_frames import FaceWriter, FORMAT
 
 
 def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, on_finish=None,
             camera=None, stream=None, check_baseline=True, program=None,
-            stage=None, sample_wait_ms=50):
+            stage=None, sample_wait_ms=50, on_surface=None):
     import bpy
     scene, project = context.scene, bpy.data.filepath
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
@@ -53,12 +53,14 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
     try:
         if original != (0, 0.):
             scene.frame_set(0)
-        obj = BodySurface(context,rig=rig,scope=stage.scope if stage else None)
+        obj = stage.surface(context) if stage else BodySurface(context, rig=rig)
+        meta['coverage'] = obj.coverage
+        if on_surface:
+            on_surface(obj.coverage)
         if stage:
-            obj.objects = np.asarray([stage.names[name] for name in obj.objects])
             meta.update(disable_rigid_body=stage.disable_rigid_body, mute_other_meshes=stage.mute_other_meshes,
                         hidden_meshes=stage.hidden, muted_meshes=stage.muted, fallback=stage.fallback)
-        weld = seam_ids(obj.xyz)
+        weld = obj.weld
         if check_baseline:
             baseline = bridge.inspect(obj, weld, program=program)
             bridge.save(out / "Baseline.json", baseline)

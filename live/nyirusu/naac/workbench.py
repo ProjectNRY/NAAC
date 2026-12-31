@@ -1,4 +1,4 @@
-"""Render both sampled meshes together in one offscreen Workbench draw."""
+"""Render one original or a pair of sampled meshes in one Workbench draw."""
 from pathlib import Path
 import time
 import traceback
@@ -28,8 +28,11 @@ class Workbench:
     def __init__(self,folder,best,check,progress,done):
         self.started=time.perf_counter()
         self.root=Path(folder)
-        self.data=[MeshFrames(self.root/str(k)) for k in (0,best)]
+        self.data=[MeshFrames(self.root/str(k)) for k in ((0,best) if best else (0,))]
         self.cam=load(self.root/'View.json')
+        # Older View.json files always reserve the width of two panels.
+        self.cam['width']=self.cam['width']//self.cam.get('columns',2)*len(self.data)
+        self.cam['columns']=len(self.data)
         self.proj=Projection(self.cam)
         self.w,self.h=self.proj.w,self.proj.h
         self.scene=bpy.context.scene
@@ -76,9 +79,14 @@ class Workbench:
 
     def geometry(self,t):
         mesh=self.mesh
-        a,b=self.data
-        faces=np.ascontiguousarray(np.vstack((a.f[t],b.f[t]+self.count)),dtype='i4')
-        points=np.vstack([self.proj.mesh(dat.x[t],t,j) for j,dat in enumerate(self.data)])
+        if len(self.data)==1:
+            a=self.data[0]
+            faces=np.ascontiguousarray(a.f[t],dtype='i4')
+            points=self.proj.mesh(a.x[t],t,.5)
+        else:
+            a,b=self.data
+            faces=np.ascontiguousarray(np.vstack((a.f[t],b.f[t]+self.count)),dtype='i4')
+            points=np.vstack([self.proj.mesh(dat.x[t],t,j) for j,dat in enumerate(self.data)])
         points[:,1]*=min(1.,900./max(1.,np.max(abs(points[:,1]))))
         vertices=np.ascontiguousarray(points*.001,dtype='f4')
         if self.prior is None or not np.array_equal(faces,self.prior):
@@ -105,9 +113,10 @@ class Workbench:
             frame=gpu.state.active_framebuffer_get()
             content=frame.read_color(0,0,self.w,self.h,4,0,'UBYTE')
             rgb=np.frombuffer(content,dtype='u1').reshape(self.h,self.w,4)[::-1,:,:3].copy()
-        if t==0 and (np.ptp(rgb[:,:,0])<8 or np.ptp(rgb[:,:self.w//2,0])<8):
+        if t==0 and any(np.ptp(view[:,:,0])<8 for view in np.hsplit(rgb,len(self.data))):
             raise RuntimeError('当前视口没有绘出人台')
-        rgb[:,self.w//2-1:self.w//2+1]=[29,36,46]
+        if len(self.data)==2:
+            rgb[:,self.w//2-1:self.w//2+1]=[29,36,46]
         self.writer.write(rgb)
     def batch(self):
         sp,region=_viewport()
@@ -144,7 +153,7 @@ class Workbench:
             if self.writer is None:
                 self.writer=Writer(self.root,self.w,self.h)
             self.batch()
-            self.progress('制作左右回放',self.i,self.n)
+            self.progress('制作左右回放' if len(self.data)==2 else '制作动作回放',self.i,self.n)
             if self.i<self.n: return .012
             self.writer.close()
             self.cam.update(ext=self.writer.ext,seconds=time.perf_counter()-self.started)
@@ -160,5 +169,5 @@ class Workbench:
         return None
 
     def start(self):
-        self.progress('制作左右回放',0,self.n)
+        self.progress('制作左右回放' if len(self.data)==2 else '制作动作回放',0,self.n)
         bpy.app.timers.register(self.tick,first_interval=.06)

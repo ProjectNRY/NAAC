@@ -9,6 +9,7 @@
 #include <numeric>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 using namespace std;
 struct V {
     double x,y,z;
@@ -89,7 +90,7 @@ inline double crossing(const Tri& a,const Tri& b,Result& r){
     if(h<=l+1e-7)return 0;
     r.a=r.b=A.v+e*(.5*(l+h)-A.v.dot(e));r.d=0;return h-l;
 }
-struct Node{int a=-1,b=-1,i=0,j=0;Box box;};
+struct Node{int a=-1,b=-1,i=0,j=0,region=-1;Box box;};
 struct Record {
     int32_t i,j;
     double distance,length;
@@ -110,17 +111,52 @@ struct Tree{
     int regions,capacity;
     double radius2;
     int total=0;
+    // Whole-action reports retain all cuts. Within a single non-repairable
+    // region they consume only the closest gap and the F0 repetition flag.
+    const int64_t *baseCuts=nullptr,*baseNear=nullptr;
+    int cutCount=-1,nearCount=0;
+    vector<double> limits;
+    bool reduced()const{return cutCount>=0;}
+    int commonRegion(int lo,int hi)const{
+        int r=part[perm[lo]];
+        for(int k=lo+1;k<hi;++k)if(part[perm[k]]!=r)return -1;
+        return r;
+    }
+    int commonChildren(const Node& n)const{
+        int r=tree[n.a].region;
+        return r==tree[n.b].region?r:-1;
+    }
+    void tighten(int r,int i,int j,double d2,bool cut){
+        double& bound=limits[r];
+        if(bound==0 || (!cut && d2>=bound))return;
+        const int64_t key=int64_t(i)*int64_t(tris.size())+j;
+        // A potentially muted pair must never become the only witness.
+        // Re-triangulation can only make this conservative check less tight.
+        if(cutCount && binary_search(baseCuts,baseCuts+cutCount,key))return;
+        if(cut){bound=0;return;}
+        // Keep all gaps <2 mm until at least one is demonstrably new.
+        // Earlier witnesses remain in out, even if a closer gap is found.
+        double keep=d2+1.e-10;
+        if(bound>=4. && keep<4. && nearCount &&
+           binary_search(baseNear,baseNear+nearCount,key))keep=4.;
+        bound=min(bound,keep);
+    }
     int build(int lo,int hi){
         int id=(int)tree.size();
         tree.emplace_back();
         tree[id].i=lo;tree[id].j=hi;
         for(int k=lo;k<hi;k++)tree[id].box.add(tris[perm[k]].box);
-        if(hi-lo<=5)return id;
+        if(hi-lo<=5){
+            tree[id].region=commonRegion(lo,hi);
+            return id;
+        }
         V s=tree[id].box.h-tree[id].box.l;
         int ax=s.x>=s.y&&s.x>=s.z?0:(s.y>=s.z?1:2);
         int mid=(lo+hi)/2;
         nth_element(perm.begin()+lo,perm.begin()+mid,perm.begin()+hi,[&](int i,int j){return tris[i].center().at(ax)<tris[j].center().at(ax);});
-        int left=build(lo,mid),right=build(mid,hi);tree[id].a=left;tree[id].b=right;return id;
+        int left=build(lo,mid),right=build(mid,hi);tree[id].a=left;tree[id].b=right;
+        tree[id].region=commonChildren(tree[id]);
+        return id;
     }
     bool nearby(const Tri& a,const Tri& b)const{
         for(int v:a.weld){
@@ -134,15 +170,18 @@ struct Tree{
         ++tests;
         if(i>j)swap(i,j);
         const Tri &a=tris[i],&b=tris[j];
-        int mode=policy[part[i]*regions+part[j]];
+        const int u=part[i],v=part[j];
+        int mode=policy[u*regions+v];
         if(!mode || a.n.len2()<.99 || b.n.len2()<.99)return;
-        double box=a.box.gap2(b.box);if(box>radius2)return;
+        const bool same=reduced() && u==v;
+        const double bound=same?limits[u]:radius2;
+        double box=a.box.gap2(b.box);if(box>bound)return;
         Result hit;
         double len=box==0?crossing(a,b,hit):0;
         if(!len){
             // Only clearances depend on the facing rule. Most nearby skin
             // faces fail it, so reject those before walking welded neighbours.
-            if(mode==3 || (mode==2 && a.n.dot(b.n)>.5))return;
+            if(bound==0 || mode==3 || (mode==2 && a.n.dot(b.n)>.5))return;
             // A shared corner does not rule out an interior crossing.
             for(int u:a.weld)for(int v:b.weld)if(u==v)return;
             // For local sheet neighbours, an ordinary mesh step is not a clearance.
@@ -152,12 +191,14 @@ struct Tree{
                 for(int h=0;h<3;h++)
                     edge_edge(a.p[k],a.p[(k+1)%3],b.p[h],b.p[(h+1)%3],hit);
             }
-            if(hit.d>radius2)return;
+            if(hit.d>bound)return;
         }
         if(!len && mode==2 && hit.d>1e-15){
             V dir=(hit.b-hit.a).unit();
             if(dir.dot(a.n)<.05 || dir.dot(b.n)>-.05)return;
         }
+        if(same)tighten(u,i,j,hit.d,len>0);
+        if(total==numeric_limits<int>::max())throw overflow_error("too many contacts");
         ++total;
         if(total<=capacity){
             Record rec{};
@@ -172,7 +213,9 @@ struct Tree{
     void visit(int i,int j){
         ++visits;
         const Node& a=tree[i];const Node& b=tree[j];
-        if(a.box.gap2(b.box)>radius2)return;
+        const double bound=reduced() && a.region>=0 && a.region==b.region ?
+            limits[a.region]:radius2;
+        if(a.box.gap2(b.box)>bound)return;
         if(a.a<0 && b.a<0){
             for(int k=a.i;k<a.j;k++)
                 for(int l=i==j?k+1:b.i;l<b.j;l++)check(perm[k],perm[l]);
@@ -190,8 +233,10 @@ struct Tree{
             Node& node=*it;
             node.box=Box{};
             if(node.a<0){
+                node.region=commonRegion(node.i,node.j);
                 for(int k=node.i;k<node.j;++k)node.box.add(tris[perm[k]].box);
             }else{
+                node.region=commonChildren(node);
                 node.box.add(tree[node.a].box);node.box.add(tree[node.b].box);
             }
             cost+=node.box.area();
@@ -200,6 +245,7 @@ struct Tree{
     }
     void run(int count,const double* xyz,const Face* faces,const int* weld,bool reuse){
         total=0;out.clear();visits=0;tests=0;builds=0;refits=0;
+        if(reduced())limits.assign(regions,radius2);
         buildNs=refitNs=0;
         static_assert(sizeof(Face)==3*sizeof(int32_t),"face ABI");
         tris.resize(count);tree.reserve(count);
@@ -245,13 +291,15 @@ struct Tree{
 #define API extern "C" __attribute__((visibility("default")))
 #endif
 API int cc_version(){return 4;}
-API int cc_pairs(
+static int findPairs(
     int nv,int nf,int ne,int nr,double radius,const double* xyz,const Face* faces,
     const int* weld,const int* ind,const int* edges,const int* part,const uint8_t* policy,
-    Record* rec,int capacity,int reuse,uint64_t* stats){
+    Record* rec,int capacity,int reuse,uint64_t* stats,const Record** view,
+    const int64_t* cuts,int cutCount,const int64_t* nearKeys,int nearCount){
     if(nv<=0 || nv>100000000 || nf<=0 || nf>100000000 || nr<=0 || nr>4096 ||
        ne<0 || capacity<=0 || !isfinite(radius)||radius<=0 || !xyz || !faces ||
-       !weld || !ind || !part || !policy || !rec || (!edges&&ne))return -1;
+       !weld || !ind || !part || !policy || (!rec&&!view) || (!edges&&ne) ||
+       cutCount < -1 || nearCount<0 || (cutCount>0 && !cuts) || (nearCount && !nearKeys))return -1;
     try {
         if(ind[0]!=0 || ind[nv]!=ne)return -2;
         for(int v=0;v<nv;v++){
@@ -265,8 +313,9 @@ API int cc_pairs(
         }
         static thread_local Tree cached;
         Tree single;
-        Tree& t=reuse?cached:single;
+        Tree& t=(reuse||view)?cached:single;
         t.ind=ind;t.edges=edges;t.part=part;t.policy=policy;t.regions=nr;t.capacity=capacity;
+        t.baseCuts=cuts;t.cutCount=cutCount;t.baseNear=nearKeys;t.nearCount=nearCount;
         t.radius2=radius*radius;
         t.run(nf,xyz,faces,weld,reuse!=0);
         if(stats){
@@ -274,7 +323,30 @@ API int cc_pairs(
             stats[2]=t.visits;stats[3]=t.tests;
             stats[4]=t.buildNs;stats[5]=t.refitNs;
         }
-        if(t.total<=capacity)copy(t.out.begin(),t.out.end(),rec);
+        if(view)*view=t.out.data();
+        else if(t.total<=capacity)copy(t.out.begin(),t.out.end(),rec);
         return t.total;
     }catch(...){return -4;}
+}
+
+// The original ABI remains available for callers with a fixed result buffer.
+API int cc_pairs(
+    int nv,int nf,int ne,int nr,double radius,const double* xyz,const Face* faces,
+    const int* weld,const int* ind,const int* edges,const int* part,const uint8_t* policy,
+    Record* rec,int capacity,int reuse,uint64_t* stats){
+    return findPairs(nv,nf,ne,nr,radius,xyz,faces,weld,ind,edges,part,policy,
+                     rec,capacity,reuse,stats,nullptr,nullptr,-1,nullptr,0);
+}
+
+// A single traversal produces a complete thread-local result. The caller
+// copies the records before making another query on the same thread.
+API int cc_pairs_view(
+    int nv,int nf,int ne,int nr,double radius,const double* xyz,const Face* faces,
+    const int* weld,const int* ind,const int* edges,const int* part,const uint8_t* policy,
+    const Record** view,int reuse,uint64_t* stats,const int64_t* cuts,int cutCount,
+    const int64_t* nearKeys,int nearCount){
+    if(!view)return -1;
+    *view=nullptr;
+    return findPairs(nv,nf,ne,nr,radius,xyz,faces,weld,ind,edges,part,policy,
+                     nullptr,numeric_limits<int>::max(),reuse,stats,view,cuts,cutCount,nearKeys,nearCount);
 }

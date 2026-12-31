@@ -25,31 +25,46 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
     # For an unknown clip start from structural pairs, never the first pose.
     pm=PatchMap(d,step=spacing,joint_source=base if stream else None,
                 provisional=stream and base is None)
-    det=Detector(d.f[0],d.weld,d.region)
+    # Match records() exactly: Hip and Torso form one reporting region.
+    # The unmerged names remain in the source for per-face warnings.
+    det=Detector(d.f[0],d.weld,pm.region)
     if stream:
         # The prefix contains complete rest geometry, weights and enough poses
         # for provisional joint classification. Read only published mesh rows.
         d.x=np.load(d.src/'Positions.npy',mmap_mode='r')
         d.n=len(d.x)
     source=base if base is not None else d
+    initial_start=time.perf_counter()
     initial=det.contacts(source.x[0],source.f[0])
+    initial_seconds=time.perf_counter()-initial_start
     reference=StaticNear(source.f[0],initial)
     baseline=BaselineCrossings(source.f[0],initial,source.region)
     initial_stats = det.local.stats
+    motion_keys=(baseline.keys,reference.keys)
     counters = np.zeros(11, np.uint64)
+    timings = np.zeros(4)
+    peak_hits=0
     def one(t):
-        raw=initial if not t and source is d else det.contacts(d.x[t],d.f[t])
+        start=time.perf_counter()
+        faces=d.f[t]
+        raw=initial if not t and source is d else det.contacts(d.x[t],faces,
+                                                            motion_keys=motion_keys if t else None)
+        contacted=time.perf_counter()
         if t:
-            h,muted,warnings,guards=baseline.select(t,d.f[t],raw)
+            h,muted,warnings,guards=baseline.select(t,faces,raw)
+            matched=time.perf_counter()
             patches=pm.measure(t,h,detail=True,physical_hits=raw if muted else None)
             stats=pm.local.stats
         else:
             # Keep F0 in the raw reference rows, outside repair and area targets.
             h,muted,warnings,patches,stats,guards=raw,0,[],[],np.zeros(5,np.uint64),()
+            matched=contacted
+        measured=time.perf_counter()
         overlay=markers.extract(d,t,patches)
-        return records(pm,t,h,patches,clearance_normals=clearance_normals,
-                       reference=reference),markers.compact(patches),overlay,(
-                       initial_stats if not t and source is d else det.local.stats),stats,muted,warnings,guards
+        frame=records(pm,t,h,patches,clearance_normals=clearance_normals,reference=reference)
+        detail=(contacted-start,matched-contacted,measured-matched,time.perf_counter()-measured)
+        contacts=initial_stats if not t and source is d else det.local.stats
+        return frame,markers.compact(patches),overlay,contacts,stats,muted,warnings,guards,detail,len(raw)
     rows,patches,marks=[],[],[]
     repeats,alerts=0,[]
     baseline_guards={}
@@ -57,7 +72,9 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
     ready=0 if stream else d.n
     finished=not stream
     stamp=time.monotonic()
-    with ThreadPoolExecutor(max_workers=min(6,os.cpu_count() or 1)) as pool:
+    workers=min(d.n,6,os.cpu_count() or 1)
+    reported=stamp
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         while len(rows)<d.n or not finished:
             if stream and not finished:
                 marker=load(d.src/'Ready.json')
@@ -73,7 +90,10 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
                     time.sleep(.055)
                     waiting+=time.perf_counter()-start
                     continue
-            for frame,areas,overlay,contacts,shells,muted,warnings,guards in pool.map(one,range(len(rows),ready)):
+            for result in pool.map(one,range(len(rows),ready)):
+                frame,areas,overlay,contacts,shells,muted,warnings,guards,detail,hits=result
+                timings+=detail
+                peak_hits=max(peak_hits,hits)
                 for key in guards:
                     if key not in baseline_guards:
                         baseline_guards[key]=np.zeros(d.n,dtype=bool)
@@ -85,14 +105,15 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
                 rows.append(frame)
                 patches.append(areas)
                 marks.append(overlay)
-                if len(rows)%15==0 or len(rows)==ready:
+                now=time.monotonic()
+                if now-reported>=.45 or len(rows)==ready:
                     progress('全身复查',len(rows),d.n)
+                    reported=now
     if stream:
         # A control may be stationary throughout a clip or start moving due to
         # a repair. Only publish after checking the complete evaluated pose.
         full=Sample(d.src)
-        verified=PatchMap(full,step=spacing)
-        if set(verified.joints)!=set(pm.joints):
+        if not pm.matches_joints(full):
             progress('关节活动范围更新，重新复查',0,full.n)
             rows,patches,full,_,_=measure(full,lambda _,i,n:progress('关节变化，重新复查',i,n),
                                            spacing,base=base,clearance_normals=clearance_normals)
@@ -101,6 +122,9 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
     d.bvh = dict(zip(('builds','refits','visited_nodes','tested_pairs',
                       'build_ns','refit_ns','area_builds','area_refits','area_reuses',
                       'area_build_ns','area_refit_ns'),map(int,counters)))
+    d.scan_detail=dict(workers=workers,initial_seconds=initial_seconds,initial_hits=len(initial),
+                       peak_records=peak_hits,buffered=det.buffered is not None,
+                       **dict(zip(('contacts','baseline','patches','records'),map(float,timings))))
     markers.write(d.src,marks)
     # Also cover jobs started from an exported sample, without a UI inspection.
     with np.load(source.src/'Surface.npz',allow_pickle=False) as surface:
@@ -210,7 +234,7 @@ def run(folder,step,*,stream=False):
     stats.update(step=step,samples=d.n,
                  area_bands=summarize(patches,config['motion_start']),
                  capture_seconds=d.meta['seconds'],scan_seconds=time.perf_counter()-start,
-                 capture_detail=d.meta['timings'],bvh=d.bvh,
+                 capture_detail=d.meta['timings'],bvh=d.bvh,scan_detail=d.scan_detail,
                  pipelined=stream,waiting_seconds=waiting,rescanned=rescanned,
                  screen=projection,screen_units='px' if screen.camera else 'mm')
     if step:

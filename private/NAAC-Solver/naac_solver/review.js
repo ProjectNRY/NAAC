@@ -45,16 +45,26 @@ for(const el of document.querySelectorAll('[data-icon],[data-help]')){
   el.prepend(icon(el.dataset.icon||'info'));
 }
 $('pose').append(icon('forward'));
-const dataFrom=id=>{
-  const el=$(id),value=JSON.parse(el.textContent);
-  el.remove();
-  return value;
-};
-const d=dataFrom('data'),c=d.config,custom=c.range_mode==='CUSTOM';
+const d=window.NAAC_REPORT,overlays=window.NAAC_OVERLAYS;
+if(!d?.config?.playback||!overlays?.stride||!overlays.folder||d.contacts?.rows?.length!==d.config.playback.frames){
+  $('busy').textContent='缺少或无法读取 ReviewData.js。请将报告目录完整解压后重新打开。';
+  return;
+}
+function unpack(source){
+  return source.rows.map((entries,frame)=>entries.map(
+    ([code,before_area,after_area,before_gap,after_gap,priority])=>({
+      ...source.legend[code],frame,before_area,after_area,before_gap,after_gap,priority
+    })));
+}
+d.rows=unpack(d.contacts);
+delete d.contacts;
+const c=d.config,custom=c.range_mode==='CUSTOM';
 const firstFrame=custom?c.repair_start:c.motion_start,lastFrame=custom?c.repair_end:c.end;
 const outside=t=>custom&&t>0&&(t<firstFrame||t>lastFrame);
 const H=custom?d.history.map(h=>({...h,...h.selected})):d.history,A=H[0],B=H[c.best];
-const pages=dataFrom('media'),P=c.playback,n=pages.length,fps=P.fps,W=P.width,Ht=P.height,mid=W/2;
+const P=c.playback,n=P.frames,fps=P.fps,W=P.width,Ht=P.height,mid=W/(P.columns||2);
+const imageName=t=>String(t).padStart(6,'0')+'.'+P.ext;
+const imagePath=t=>P.frame_dir+'/'+imageName(t);
 const player=$('video'),g=player.getContext('2d',{alpha:false});
 player.width=W;player.height=Ht;
 $('player').style.setProperty('--ratio',String(W/Ht));
@@ -78,7 +88,8 @@ if(!compared){
   $('pose').hidden=true;
   $('category').querySelector('optgroup:last-child').disabled=true;
   player.setAttribute('aria-label','原动作回放');
-  $('exportVideo').hidden=true;
+  $('exportVideo').title='下载完整视频';
+  $('exportVideo').removeAttribute('aria-haspopup');
   glyph('zoom','zoom','放大视图');
 }
 const gradeName=v=>v==='危险距离'?'危险近距':v;
@@ -137,8 +148,9 @@ function pairs(parent,rows){
 const help={
   about:['报告说明',
     ['报告内容',compared
-      ?'本报告记录原动作与最终保留动作的全段复查结果，包含动作回放、碰撞明细、动作偏移与运行记录四个视图。回放画面与统计数据均内嵌于当前文件，可离线查看。'
-      :'本报告记录当前动作的全段检测结果，包含动作回放、碰撞明细与运行记录三个视图。回放画面与统计数据均内嵌于当前文件，可离线查看。'],
+      ?'本报告记录原动作与最终保留动作的全段复查结果，包含动作回放、碰撞明细、动作偏移与运行记录。请保留完整报告目录以便离线查看。'
+      :'本报告记录当前动作的全段检测结果，包含动作回放、碰撞明细与运行记录。请保留完整报告目录以便离线查看。'],
+    ['回放文件','完整视频保存在 '+P.video+'。网页按需读取 '+P.frame_dir+'/ 下的帧图和 '+overlays.folder+'/ 下的透视标记。统计数据保存在 ReviewData.js。'],
     ['视图说明',compared
       ?'「动作回放」提供左右同步预览与片段定位；「碰撞明细」列出各轮次与各部位组合的接触记录；「动作偏移」汇总关节位移、控制骨转角与画面投影变化；「运行记录」保留各轮统计、运行参数及导出文件。'
       :'「动作回放」提供原动作预览与片段定位；「碰撞明细」列出各部位组合的逐帧接触记录；「运行记录」保留全段统计、运行参数及导出文件。'],
@@ -229,11 +241,13 @@ $('files').onclick=()=>{
     if(!available.length)return;
     content.append(node('h3','',title));
     for(const [name,url] of available){
-      const a=node('a');a.href=url;a.download=url;
+      const a=node('a');a.href=url;a.download=url.split('/').pop();
       a.append(icon('download'),name,node('small','',url));content.append(a);
     }
   }
+  section('回放',[['完整视频（无标记）',P.video],['当前帧图片',imagePath(shown<0?time:shown)]]);
   section('动作',[['动作库','Actions.blend',!!c.archive],['修复数据','Repair.npz',compared],['动作信息','Action.json']]);
+  section('蒙皮',[['覆盖与候选材质','Surface.json',!!c.coverage]]);
     section('碰撞',[['初始相交位置','InitialCrossings.csv'],['动作警告','SelfWarnings.csv'],['剩余风险','Remaining.csv'],['新增与加重','Regressions.csv'],['全部区间','Intervals.csv'],['逐帧接触','Contacts.csv'],['各轮变化','IterationChanges.csv']]);
   section('改动幅度',[['关键帧','Keys.csv'],['峰值摘要','Review.csv'],['逐帧偏移','Motion.csv'],['关节明细','Motion.json'],['投影偏移','Projection.csv'],['屈肘补偿','Elbows.csv',!!c.elbow_review],['暂缓修正','Deferred.csv',!!c.deferred_ik]]);
   section('运行数据',[['迭代记录','Iterations.csv'],['采样耗时','Timing.csv'],['完整数据','Report.json'],['报告说明','README.md'],['求解器署名','Credits.txt']]);
@@ -267,6 +281,38 @@ function highlightFrame(t){
   highlighted=next;
 }
 const cache=new Map();
+const blocks=new Map();
+// Classic scripts can read relative files on a local drive without a server.
+// Keep only the current block and its neighbours, even during long playback.
+function overlayFor(t){
+ const first=t-t%overlays.stride;
+ let pending=blocks.get(first);
+ if(pending)blocks.delete(first);
+ else pending=new Promise((resolve,reject)=>{
+   const script=node('script'),path=overlays.folder+'/'+String(first).padStart(6,'0')+'.js';
+   const done=()=>{
+     script.remove();
+     const rows=script.naac;
+     if(Array.isArray(rows)&&rows.length===Math.min(n-first,overlays.stride)&&
+        rows.every(row=>Array.isArray(row)&&row.length>=(compared?4:2)))resolve(rows);
+     else reject(Error('无法读取透视标记 '+path));
+   };
+   script.onload=script.onerror=done;
+   script.src=path;
+   document.head.append(script);
+ });
+ blocks.set(first,pending);
+ if(blocks.size>3)blocks.delete(blocks.keys().next().value);
+ return pending.then(rows=>rows[t-first]);
+}
+function requestOverlay(t,item){
+ if(!red||item.overlay||item.loading||item.overlayError)return;
+ item.loading=true;
+ overlayFor(t).then(row=>{item.overlay=row},err=>{item.overlayError=err.message}).then(()=>{
+   item.loading=false;
+   if(cache.get(t)===item&&t===shown&&red)paint(t);
+ });
+}
 function pathFor(encoded,step){
  if(!encoded)return null;
  const s=atob(encoded),path=new Path2D();
@@ -279,7 +325,10 @@ function pathFor(encoded,step){
 }
 function load(t){
  if(t<0||t>=n)return;
- if(cache.has(t))return cache.get(t);
+ if(cache.has(t)){
+   const item=cache.get(t);
+   requestOverlay(t,item);return item;
+ }
  const item={img:new Image(),ready:false,paths:null};
  cache.set(t,item);
  item.img.decoding='async';
@@ -287,35 +336,45 @@ function load(t){
    item.ready=true;
    if(t===time&&cache.get(t)===item)present(t);
  };
- item.img.onerror=()=>{item.failed=true;if(t===time&&cache.get(t)===item){pause();$('busy').hidden=false;$('busy').textContent='无法加载 F'+t+' 的画面'}};
- item.img.src='data:image/'+P.ext+';base64,'+pages[t][0];
+ item.img.onerror=()=>{item.failed=true;if(t===time&&cache.get(t)===item)missingFrame(t)};
+ item.img.src=imagePath(t);
+ requestOverlay(t,item);
  return item;
+}
+function missingFrame(t){
+ pause();$('busy').hidden=false;
+ $('busy').textContent='无法读取 '+imagePath(t)+'，请确认帧图文件夹与报告在同一目录。';
 }
 function resident(t){
  const count=playing?8:4;
  for(const k of cache.keys())if(k<t-3||k>t+count+1)cache.delete(k);
  const item=load(t);
  if(item.ready)present(t);
- else if(item.failed){pause();$('busy').hidden=false;$('busy').textContent='无法加载 '+frame(t)}
+ else if(item.failed)missingFrame(t);
  for(let k=1;k<=count;k++)load(t+k);
  if(!playing){load(t-1);load(t-2)}
 }
 function paint(t){
  const item=cache.get(t);if(!item||!item.ready)return;
- drawFrame(g,t,item,red,scale,dx,dy);
+ requestOverlay(t,item);
+ const note=$('overlayNote');
+ note.hidden=!red||!!item.overlay;
+ if(!note.hidden)note.textContent=item.overlayError||'载入透视标记…';
+ drawFrame(g,t,item,red&&!!item.overlay,scale,dx,dy);
 }
 function drawFrame(g,t,item,red,scale=1,dx=0,dy=0){
- if(!compared){
+ if(!compared&&P.columns!==1){
    g.save();
    g.drawImage(item.img,0,0,1,Ht,0,0,W,Ht);
    g.translate(mid/2,0);
- }else if(scale===1)g.drawImage(item.img,0,0);
- if(red&&!item.paths)item.paths=pages[t].slice(1).map((p,i)=>pathFor(p,i%2===0?12:8));
+ }else if(compared&&scale===1)g.drawImage(item.img,0,0);
+ if(red&&!item.paths)item.paths=item.overlay.map((p,i)=>pathFor(p,i%2===0?12:8));
  for(let j=0;j<(compared?2:1);j++){
   const x=j*mid,cx=x+mid/2,cy=Ht/2;
   g.save();g.beginPath();g.rect(x,0,mid,Ht);g.clip();
   g.translate(cx+dx,cy+dy);g.scale(scale,scale);g.translate(-cx,-cy);
-  if(!compared)g.drawImage(item.img,0,0,mid-2,Ht,0,0,mid-2,Ht);
+  if(P.columns===1)g.drawImage(item.img,0,0);
+  else if(!compared)g.drawImage(item.img,0,0,mid-2,Ht,0,0,mid-2,Ht);
   else if(scale!==1)g.drawImage(item.img,0,0);
   if(red){
    const fill=item.paths[j*2],line=item.paths[j*2+1];
@@ -337,8 +396,8 @@ function drawFrame(g,t,item,red,scale=1,dx=0,dy=0){
    }
    g.restore()
  }
- if(!compared)g.restore();
- else{g.fillStyle='rgba(0,0,0,.35)';g.fillRect(mid-1,0,2,Ht)}
+ if(!compared&&P.columns!==1)g.restore();
+ if(compared){g.fillStyle='rgba(0,0,0,.35)';g.fillRect(mid-1,0,2,Ht)}
 }
 function value(e,k){
   const grade=e[k],m=e[k+'_area'],gap=e[k+'_gap'];
@@ -438,7 +497,7 @@ function setZoom(z,x=0,y=0){
 player.onwheel=e=>{
  e.preventDefault();const rect=player.getBoundingClientRect();
  const pos=(e.clientX-rect.left)*W/rect.width;
- const x=compared?pos%mid-mid/2:clamp(pos-mid,-mid/2,mid/2),y=(e.clientY-rect.top)*Ht/rect.height-Ht/2;
+ const x=compared?pos%mid-mid/2:clamp(pos-W/2,-mid/2,mid/2),y=(e.clientY-rect.top)*Ht/rect.height-Ht/2;
  setZoom(scale*Math.exp(-e.deltaY*.0017),x,y)
 };
 player.onpointerdown=e=>{if(scale>1){drag=[e.clientX,e.clientY,dx,dy];player.setPointerCapture(e.pointerId);player.classList.add('drag')}};
@@ -750,10 +809,7 @@ function useRound(step){
   roundPicker.value=String(step);
   if(step!==roundNumber){
     const source=d.contact_rounds[step];
-    records=step===c.best?d.rows:source.rows.map((entries,frame)=>entries.map(
-      ([code,before_area,after_area,before_gap,after_gap,priority])=>({
-        ...source.legend[code],frame,before_area,after_area,before_gap,after_gap,priority
-      })));
+    records=step===c.best?d.rows:unpack(source);
     roundNumber=step;
   }
   for(const key of ['regress','resolved'])scopeOption(key).hidden=!step;
@@ -1000,8 +1056,46 @@ function showTab(key){
   }
 }
 for(const b of document.querySelectorAll('[data-tab]'))b.onclick=()=>showTab(b.dataset.tab);
+function setupSurfaceScope(){
+  const surface=c.coverage;
+  if(!surface?.regions?.length)return;
+  const box=$('surfaceScope'),rows=$('surfaceRows');
+  const warnings=surface.regions.filter(r=>r.warnings.length);
+  box.hidden=false;
+  box.classList.toggle('incomplete',!!warnings.length);
+  $('surfaceSummary').textContent=fmt(surface.triangles)+' 面　·　'+
+    (warnings.length?warnings.map(r=>r.label).join('、')+' 待复核':'已检查 '+surface.regions.length+' 个部位');
+  const topology=surface.topology;
+  const method=topology?'拓扑优先，接合 '+fmt(topology.joined_edges)+' 条边，射线加权使用 '+fmt(surface.ray_casts)+' 条射线':
+    surface.base==='explicit'?'自定义主体范围':'自动识别';
+  $('surfaceNotes').textContent=method+'。手动规则 '+surface.bindings.length+' 条。每个骨段检查 '+
+    surface.rings+' 个截面，每个截面统计 '+surface.directions+' 个方向。可在「下载」中获取 Surface.json 查看所有候选材质。';
+  if(surface.timing_ms)$('surfaceNotes').append(' F0 选面 '+fix(surface.timing_ms.selection,1)+
+    ' ms，其中射线加权 '+fix(surface.timing_ms.rays,1)+' ms。');
+  const methods={topology:'拓扑',topology_rays:'拓扑 + 射线加权',manual:'手动替换',explicit:'自定义范围'};
+  for(const r of surface.regions){
+    const row=rows.insertRow();
+    const label=row.insertCell();
+    label.textContent=r.label;
+    if(methods[r.selection?.method])label.append(node('small','',methods[r.selection.method]));
+    const coverage=row.insertCell();
+    coverage.textContent=r.rings==null?'未测':r.rings+' / '+surface.rings;
+    if(r.sections?.length)coverage.title='各截面覆盖方向数  '+r.sections.join(' · ');
+    row.insertCell().textContent=fmt(r.triangles);
+    row.insertCell().textContent=fix(r.area_cm2,1);
+    const slots=row.insertCell();
+    for(const s of r.slots.filter(s=>s.selected)){
+      const label=s.object+' · '+s.slot+' · '+(s.material||'无材质')+'　'+fmt(s.selected)+' 面';
+      slots.append(node('div','',label+(s.manual?'（手动 '+fmt(s.manual)+' 面）':'')));
+    }
+    row.insertCell().textContent=r.warnings.join('、');
+  }
+}
+setupSurfaceScope();
 function setupMeshWarnings(){
-  const {initial=[],later=[]}=d.warnings||{};
+  const {initial=[],fields}=d.warnings||{};
+  const later=fields?d.warnings.later.map(values=>
+    Object.fromEntries(fields.map((k,i)=>[k,values[i]]))):(d.warnings?.later||[]);
   if(!initial.length&&!later.length)return;
   const box=$('meshWarnings'),kind=$('warningKind'),region=$('warningRegion');
   const counts=new Map(),groups=[];
