@@ -41,7 +41,7 @@
       <span class="num muted" id="scoreOld"></span><i data-icon="arrow" id="scoreArrow"></i>
       <strong class="num" id="scoreNow"></strong>
       <span class="badge" id="change"></span>
-      <button data-help="counts" title="穿模帧如何统计"></button>
+      <button data-help="counts" title="穿模帧统计说明"></button>
     </div>
   </div>
   <section id="page-watch" aria-label="动作回放">
@@ -86,7 +86,7 @@
           <div class="legend">
             <span class="num" id="from">00:00</span>
             <span class="key"><i></i>原动作</span><span class="key" id="legendB"><i></i>修复版</span>
-            <span class="legendHelp">最大穿模面积<button data-help="plot" title="了解面积曲线"></button></span>
+            <span class="legendHelp">最大穿模面积<button data-help="plot" title="面积曲线说明"></button></span>
             <span class="num" id="until"></span>
           </div>
         </div>
@@ -94,7 +94,7 @@
       <aside>
         <div class="card queue">
           <div class="cardHeading">
-            <h2>复核片段</h2><span class="count num" id="qty"></span><button data-help="queue" title="如何复核片段"></button>
+            <h2>复核片段</h2><span class="count num" id="qty"></span><button data-help="queue" title="复核片段说明"></button>
             <button class="icon push" id="order" data-icon="sort" title="切换为按时间排序"></button>
           </div>
           <div class="picker">
@@ -120,7 +120,7 @@
         </div>
         <section class="card live">
           <div class="cardHeading">
-            <h2 id="now">当前帧</h2><span class="count num" id="liveCount"></span><button data-help="live" title="当前帧数据说明"></button>
+            <h2 id="now">当前帧</h2><span class="count num" id="liveCount"></span><button data-help="live" title="当前帧说明"></button>
             <button class="link push" id="frameDetails" data-icon="out">查看明细</button>
           </div>
           <div id="live"></div>
@@ -132,7 +132,7 @@
   <section id="page-contacts" hidden aria-label="碰撞明细">
     <div class="card contactCard">
       <div class="cardHeading">
-        <h2>碰撞明细</h2><button data-help="contacts" title="如何阅读明细"></button>
+        <h2>碰撞明细</h2><button data-help="contacts" title="碰撞明细说明"></button>
         <select id="round" aria-label="复查轮次"></select>
         <label class="check"><input id="pendingOnly" type="checkbox" checked>只看待复核</label>
         <button id="reset" class="ghost push" data-icon="reset">重置</button>
@@ -164,7 +164,7 @@
   </section>
   <section id="page-motion" hidden aria-label="动作偏移">
     <div class="card motionCard">
-      <div class="cardHeading"><h2>动作偏移</h2><span class="count num" id="motionCount" aria-live="polite"></span><button data-help="motion" title="哪些改动值得复核"></button>
+      <div class="cardHeading"><h2>动作偏移</h2><span class="count num" id="motionCount" aria-live="polite"></span><button data-help="motion" title="动作偏移说明"></button>
         <button class="link push" id="handInfo" data-icon="hand">手指与手腕</button>
       </div>
       <div class="fields" id="motionFilters" role="group" aria-label="动作偏移筛选">
@@ -189,7 +189,7 @@
   </section>
   <section id="page-run" hidden aria-label="运行记录">
     <div class="card">
-      <div class="cardHeading"><h2>各轮结果</h2><button data-help="rounds" title="轮次和用时说明"></button>
+      <div class="cardHeading"><h2>各轮结果</h2><button data-help="rounds" title="轮次与耗时说明"></button>
         <span id="elapsed" class="push secondary"></span>
       </div>
       <div class="scroll"><table>
@@ -198,9 +198,9 @@
       </table></div>
     </div>
     <div class="cards">
-      <section class="card"><div class="cardHeading"><h2>运行参数</h2><button data-help="options" title="参数作用"></button></div><dl id="config"></dl></section>
-      <section class="card"><div class="cardHeading"><h2>接触变化</h2><button data-help="flow" title="接触如何计数"></button></div><dl id="flow"></dl></section>
-      <section class="card"><div class="cardHeading"><h2>动作与回放</h2><button data-help="playback" title="回放与动作库"></button></div><dl id="output"></dl></section>
+      <section class="card"><div class="cardHeading"><h2>运行参数</h2><button data-help="options" title="运行参数说明"></button></div><dl id="config"></dl></section>
+      <section class="card"><div class="cardHeading"><h2>接触变化</h2><button data-help="flow" title="接触变化说明"></button></div><dl id="flow"></dl></section>
+      <section class="card"><div class="cardHeading"><h2>动作与回放</h2><button data-help="playback" title="动作与回放说明"></button></div><dl id="output"></dl></section>
     </div>
   </section>
 </main>

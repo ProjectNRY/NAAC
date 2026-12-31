@@ -191,8 +191,9 @@ def _markdown(info,history,rows,intervals,peaks):
     best=info['best']
     end=history[best]
     custom=info['range_mode']=='CUSTOM'
+    scan_only=not info['iterations']
     start,stop=repair_bounds(info) if custom else (info['motion_start'],info['end'])
-    span=f'F{start}' if start==stop else f'F{start}–{stop}'
+    span=f'F{start}' if start==stop else f'F{start}–F{stop}'
     if custom:
         history=[{**h,**h['selected']} for h in history]
         end=history[best]
@@ -200,71 +201,122 @@ def _markdown(info,history,rows,intervals,peaks):
     events=[e for e in intervals if _pending(e) and e['last']>=start]
     summary=Counter(e['state'] for e in subset)
     flow=info['flow']
+    if scan_only:
+        overview=f"本次任务针对原动作 `{info['action']}` 执行全段检测，未创建修复版动作。"
+        scope_line=f"本次检测覆盖 F0–F{info['end']} 共 {info['end']+1} 个整数帧（帧率 {info['fps']:.3g} fps）。下表统计区间为 {span}，各阶段耗时覆盖全段求值。原动作曲线与手柄指纹为 `{info['source_hash']}`。"
+    elif info['preview']:
+        overview=f"原动作 `{info['action']}` 共完成 {len(history)-1} 轮修复复查，最终保留第 {best} 轮结果 `{info['preview']}`。"
+        scope_line=f"每轮复查均覆盖 F0–F{info['end']} 共 {info['end']+1} 个整数帧（帧率 {info['fps']:.3g} fps）。下表统计区间为 {span}，各阶段耗时覆盖全段求值。原动作曲线与手柄指纹为 `{info['source_hash']}`。"
+    else:
+        rounds_done=len(history)-1
+        overview=(f"原动作 `{info['action']}` 共完成 {rounds_done} 轮复查，未生成新的修改版本，沿用原动作。" if rounds_done
+                  else f"原动作 `{info['action']}` 在初始检测后未生成新的修改版本，沿用原动作。")
+        scope_line=f"复查覆盖 F0–F{info['end']} 共 {info['end']+1} 个整数帧（帧率 {info['fps']:.3g} fps）。下表统计区间为 {span}，各阶段耗时覆盖全段求值。原动作曲线与手柄指纹为 `{info['source_hash']}`。"
     lines=[
-      '# NAAC-Solver',
+      '# NAAC-Solver 复核报告',
       '',
-      '[查看交互报告](Review.html)',
+      '[打开交互式报告](Review.html)',
       '',
-      f"原动作 `{info['action']}`。已复查 {len(history)-1} 轮，保留第 {best} 轮"
-      + (f" `{info['preview']}`。" if info['preview'] else '，沿用原动作。'),
-      f"全身复查 F0–{info['end']}，每轮求值 {info['end']+1} 帧。下表统计 {span}，耗时覆盖全段。"
-      f" 帧率 {info['fps']:.3g} fps。原动作及手柄指纹 `{info['source_hash']}`。",
+      overview,
       '',
-      '| 轮次 | 相交帧 | 危险近距帧 | 图距 >2 相交帧 | 新增穿模帧对 | 最大单片 cm² | 采样 s | 检测 s | 求解及读写 s |',
-      '|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+      scope_line]
     if custom:
-        lines.insert(-3,f"选区 {span}，区间外另有 {end['outside']['cross']['frames']} 帧相交、"
-                     f"{end['outside']['danger']['frames']} 帧危险近距，仅复查。整段分段统计从 F{info['motion_start']} 开始，见 Iterations.csv。")
+        lines+=['',
+                f"本次任务仅修正选区 {span}。选区之外另有 {end['outside']['cross']['frames']} 帧存在穿模、{end['outside']['danger']['frames']} 帧存在危险近距，均仅作复查而不修改。自 F{info['motion_start']} 起的整段统计记录在 [Iterations.csv](Iterations.csv) 中。"]
+    lines+=[
+      '',
+      '## 各轮结果',
+      '',
+      '| 轮次 | 穿模帧 | 危险近距帧 | 远端穿模帧（图距 > 2） | 新增穿模组数 | 最大单片面积（cm²） | 采样（s） | 复查（s） | 下轮求解与读写（s） |',
+      '|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
     for s in history:
         solve=s['solve_seconds']
         lines.append(f"| {s['step']} | {s['cross']['frames']} | {s['danger']['frames']} | {s['far_cross']['frames']} | {s['new_cross']['pairs']} | {s['largest_cm2']:.2f} | {s['capture_seconds']:.2f} | {s['scan_seconds']:.2f} | {solve:.2f} |")
     if any(s['pipelined'] for s in history):
-        lines+=['','采样与检测并行，表中耗时有重叠。检测时间已扣除等待新帧的时长。每行的求解耗时用于生成下一轮候选。']
-    lines+=['','[采样分项耗时](Timing.csv) 区分 Blender 切帧与求值、读取网格、骨骼与镜头、批次间的等待。计时器间隔已包含请求的等待及调度开销。其余采样用时包括起始检查、磁盘写入与回调开销。']
+        pipe_note='本次运行启用了流式并行处理，采样与复查阶段存在时间重叠；表中复查耗时已扣除等待采样帧的时长。'
+        if not scan_only:
+            pipe_note+='每行的「下轮求解与读写」耗时对应基于本轮结果生成下一轮候选动作的用时。'
+        lines+=['',pipe_note]
+    lines+=['','各阶段的采样分项耗时记录在 [Timing.csv](Timing.csv) 中，分别统计 Blender 切帧与依赖图求值、网格读取、骨骼与相机读取以及批次间等待的时间。其中，计时器间隔包含配置的批次等待与调度开销；其余采样耗时主要来自起始检查、磁盘写入与回调处理。']
     if info.get('deferred_ik'):
-        lines+=['',f"为保留已分开的跨部位接触，共 {info['deferred_ik']} 次暂缓仅能由同一个末端 IK 控制的相邻关节修正。见 [暂缓明细](Deferred.csv)。"]
-    view=info.get('camera') or 'F0 正面正交'
-    lines+=['',f"主采样视图为 `{view}`。累计偏离惩罚 {info['fidelity']:.2f}，投影保真 {info['visual']:.2f}。"
-            '画面按原动作逐帧投影，保持双手关系的权重随手间距与手部尺度变化。回放固定为正面全身视图。',
-            '',f"[逐帧投影偏移](Projection.csv) 以 {end['screen_units']} 计。HandPair 为左右腕向量的变化量，PalmPair 为两手指骨中心连线的变化量。无指骨时取手部网格中心，镜头后方留空。"]
-    lines+=['',f"检测与修复用时 {info['wall_seconds']:.1f} 秒，含后台启动、关键帧写入和通信，不含整理报告。停止原因「{history[-1]['reason']}」。",
-            '',f"重点接触按帧和部位组合计数。已达标 {summary['resolved']}，尝试后仍有风险 {summary['residual']}，无可用控制骨 {summary['blocked']}，尚未尝试 {summary['untried']}。",
-            '',f"原穿模中有 {flow['cross_to_danger']} 组已分离但不足 2 mm。新出现 {flow['new_danger']} 组危险近距，原有近距仍未达标 {flow['danger_to_danger']} 组。观察区 {end['watch']['pairs']} 组，不计入待修。",
-            '',f"图距大于 2 的部位组合还剩 {end['far_cross']['pairs']} 组穿模、{end['far_danger']['pairs']} 组危险近距。重点相交共 {end['cross']['pairs']} 组，其中腋下 {end['axilla']['pairs']} 组。",
-            '', '## 仍需复核的接触', '',
-            '| 帧段 | 部位 | 级别 | 图距离 | 峰值帧 | 该帧原面积 → 现面积 cm² | 现间距 mm |','|---|---|---|---:|---:|---:|---:|']
+        lines+=['',f"为保持先前已分离的跨部位接触，求解器共有 {info['deferred_ik']} 次暂缓了仅能通过同一末端 IK 控制器调整的相邻关节修正，详见 [Deferred.csv](Deferred.csv)。"]
+    view=info.get('camera') or 'F0 正面正交视图'
+    lines+=['','## 视图与运行汇总','']
+    if scan_only:
+        lines.append(f"参考视图为 `{view}`；报告中的回放画面采用基于 F0 解剖朝向生成的正面全身视图。")
+    else:
+        lines+=[f"投影引导视图为 `{view}`，偏离约束为 {info['fidelity']:.2f}，投影权重为 {info['visual']:.2f}。投影约束依据原动作逐帧计算，双手相对位置的保持权重随腕距与手部尺度自适应调整；报告中的回放画面统一采用正面全身视图。",
+                '',f"逐帧投影偏移记录在 [Projection.csv](Projection.csv) 中，单位为 {end['screen_units']}。其中，`HandPair` 表示左右手腕连线向量的变化量，`PalmPair` 表示双手指骨中心连线向量的变化量（无指骨时改用手部网格中心）；目标点位于相机后方而无有效投影时留空。"]
+    run_line=(f"全段检测总耗时 {info['wall_seconds']:.1f} 秒" if scan_only
+              else f"检测与修复总耗时 {info['wall_seconds']:.1f} 秒")
+    run_line+='（含后台进程启动、关键帧写入与数据通信，不含回放渲染与报告打包）'
+    run_line+=('。' if scan_only else f"，结束原因：{history[-1]['reason']}。")
+    lines+=['',run_line]
+    if scan_only:
+        lines+=['',f"在统计区间 {span} 内，重点接触按「帧 × 部位对」计数：共检出重点穿模 {end['cross']['pairs']} 组（其中腋下 {end['axilla']['pairs']} 组）、危险近距 {end['danger']['pairs']} 组、观察区 {end['watch']['pairs']} 组；解剖图距大于 2 的跨部位组合包含 {end['far_cross']['pairs']} 组穿模与 {end['far_danger']['pairs']} 组危险近距。"]
+    else:
+        lines+=['',f"在统计区间 {span} 内，重点接触按「帧 × 部位对」计数：已达标 {summary['resolved']} 组，尝试后仍有风险 {summary['residual']} 组，缺少可用控制骨 {summary['blocked']} 组，尚未尝试 {summary['untried']} 组。",
+                '',f"接触状态变化中，原有穿模已有 {flow['cross_to_danger']} 组分离但间距仍小于 2 mm（转为危险近距），原有危险近距仍有 {flow['danger_to_danger']} 组未达标，新增危险近距 {flow['new_danger']} 组；观察区共 {end['watch']['pairs']} 组，不计入待处理风险。",
+                '',f"最终结果中，重点穿模共剩 {end['cross']['pairs']} 组（其中腋下 {end['axilla']['pairs']} 组）；解剖图距大于 2 的跨部位组合剩余 {end['far_cross']['pairs']} 组穿模与 {end['far_danger']['pairs']} 组危险近距。"]
+    lines+=['', '## 待复核接触', '']
     important=[e for e in events if e['distance']>2]
-    for e in (important+[e for e in events if e['distance']<=2])[:12]:
-        lines.append(f"| {e['first']}–{e['last']} | {e['name']} | {e['after']} | {e['distance']} | {e['frame']} | {e['before_area']:.2f} → {e['after_area']:.2f} | {e['after_gap']:.3f} |")
-    lines+=['','## 动作改动幅度','','| 帧 | 关节 | 最大位移 mm | 单帧最大旋转 | 控制骨 |','|---:|---|---:|---:|---|']
-    for r in [e for e in peaks if e['metric']=='mm'][:8]:
-        lines.append(f"| {r['frame']} | {r['joint']} | {r['mm']:.1f} | {r['angle']:.1f}° | {r['control']} |")
-    lines+=['','## 统计口径','',
-        '每帧先查人体真实三角交线和完全没入，再估计皮肤在另一分区内的面积。按部位对取最大连通片两侧的较大值。面积受分区开口、封口和采样间距影响。未计算精确体积。',
-        '危险距离指未交叉且不足 2 mm。2–5 mm 为观察区，允许通过。无命中表示 5 mm 搜索范围内没有符合朝向、邻接规则的接触，不代表测得精确间距。空白距离不按零计算。',
-        '表内重点统计含腋下及延伸出关节的接触。关节局部、分区内部和接缝另列在逐帧表。一个动作帧可能同时有多组穿模和近距，帧数不能相加。新增相对原动作计算，各轮相较上一轮的变化见 [IterationChanges.csv](IterationChanges.csv)。',
-        '图距离为最近共同起点到两端的有向最短路长度和。躯干到前臂额外有直接关系。放宽还需要实际活动关节和两侧局部性。仅改可编辑骨骼通道，保留原动作。',
-        'Review.csv 分别按关节位移、骨骼转角和位移二阶差分排序，同一指标附近 0.4 秒只保留最高峰。位移以求值关节中心计算，转角是相对原动作的局部旋转量。建议结合实际镜头看动作是否自然。',
-        '检查涵盖全部整数帧，包括补帧和相邻关键帧区间。未覆盖连续时间、纯共面重叠、衣服厚度及布料动力学。']
+    pending_rows=(important+[e for e in events if e['distance']<=2])[:12]
+    compared=bool(best and info['preview'])
+    if pending_rows:
+        if compared:
+            lines+=['| 帧段 | 部位 | 级别 | 图距 | 峰值帧 | 原面积 → 现面积（cm²） | 现间距（mm） |','|---|---|---|---:|---:|---:|---:|']
+        else:
+            lines+=['| 帧段 | 部位 | 级别 | 图距 | 峰值帧 | 穿入面积（cm²） | 最小间距（mm） |','|---|---|---|---:|---:|---:|---:|']
+        for e in pending_rows:
+            seg=f"F{e['first']}" if e['first']==e['last'] else f"F{e['first']}–F{e['last']}"
+            grade='危险近距' if e['after']=='危险距离' else e['after']
+            area_cell=f"{e['before_area']:.2f} → {e['after_area']:.2f}" if compared else f"{e['after_area']:.2f}"
+            lines.append(f"| {seg} | {e['name']} | {grade} | {e['distance']} | F{e['frame']} | {area_cell} | {e['after_gap']:.3f} |")
+    else:
+        lines.append(f"统计区间 {span} 内无待复核的重点接触。")
+    motion_peaks=[e for e in peaks if e['metric']=='mm'][:8]
+    if not scan_only:
+        lines+=['','## 动作改动幅度','']
+        if motion_peaks:
+            lines+=['| 帧 | 关节 | 最大位移（mm） | 单帧最大转角 | 控制骨 |','|---:|---|---:|---:|---|']
+            for r in motion_peaks:
+                lines.append(f"| F{r['frame']} | {r['joint']} | {r['mm']:.1f} | {r['angle']:.1f}° | {r['control']} |")
+        else:
+            lines.append('本次运行未产生骨骼动作改动。')
+    method=[
+        '- **相交与面积估算**：每帧先检测人体皮肤表面的真实三角面交线与完全没入情形，再按分区估算穿入另一区域内部的表面面积。对同一对部位，取最大连通穿入片在相交两侧中较大一侧的面积作为代表值。面积按表面采样估算，受分区开口、临时封口及采样间距影响。',
+        '- **接触分级**：表面相交或完全没入记为「穿模」；表面未相交但法向相对且最小间距小于 2 mm 记为「危险近距」；间距在 2–5 mm 之间记为「观察区」，不计入待处理风险。「无命中」表示在 5 mm 搜索半径与朝向、邻接规则内未检出接触，对应间距留空。',
+        '- **重点统计与去重**：重点统计包含跨部位、腋下及延伸出活动关节范围的接触；局部关节折叠、单一分区内部接触与网格接缝单独记录在逐帧明细表中。穿模帧数与危险近距帧数各自独立统计，同一帧的不同部位可同时计入两项。'+('' if scan_only else '报告中的「新增」均相对原动作计算，各轮相较上一轮的变化记录在 [IterationChanges.csv](IterationChanges.csv) 中。'),
+        '- **解剖图距'+( '' if scan_only else '与编辑范围')+'**：人体解剖有向图以躯干为起点连接头颈及四肢各段（躯干直接指向头颈、上臂、前臂与大腿），两部位的图距为从最近共同上游节点到两者的最短有向路径长度之和。相邻部位是否按局部关节折叠归类，另依据实际关节活动情况与接触位置判定。'+('' if scan_only else '求解器仅修改可编辑的肢体骨骼通道，原始动作数据块保持不变。')]
+    if not scan_only:
+        method.append('- **动作偏移峰值**：[Review.csv](Review.csv) 分别按关节位移、控制骨局部转角与位移二阶差分排序，同一指标在相邻 0.4 秒窗口内仅保留峰值帧。关节位移基于求值后的关节中心世界坐标计算，转角为同一控制骨相对原动作的局部旋转差。')
+    method.append('- **检测范围**：检测覆盖 F0 至场景末帧的全部整数帧（含补帧与关键帧插值区间），对象为角色自身皮肤表面，不包含帧间插值时刻、纯共面重叠与衣物模拟。')
+    lines+=['','## 统计口径与检测范围','',*method]
     if info.get('archive'):
         clip=info['playback']
+        playback_label='左右同步回放' if compared else '动作回放'
+        arch=info['archive']
+        if arch['before']==arch['after']:
+            archive_line=f"动作归档文件 [Actions.blend](Actions.blend) 保存了动作 `{arch['before']}`，可在 Blender 中通过「文件 → 追加 → Actions.blend → Action」导入至结构匹配的骨架。"
+        else:
+            archive_line=f"动作归档文件 [Actions.blend](Actions.blend) 保存了原动作 `{arch['before']}` 与保留动作 `{arch['after']}`，可在 Blender 中通过「文件 → 追加 → Actions.blend → Action」导入至结构匹配的骨架。"
         lines+=['','## 动作存档与回放','',
-                f"[左右同步回放](Review.html) 包含 {clip['frames']} 帧 {clip['renderer']} 画面，{clip['width']} × {clip['height']}，制作画面用时 {clip['seconds']:.1f} 秒。空格播放，左右键逐帧，H 切换红色透视。红色是重点穿入的三角面近似投影和相交线，关节局部、分区内部和接缝保留在明细中。",
-                f"在 Blender 使用「文件 → 追加 → [Actions.blend](Actions.blend) → Action」可取回原动作 `{info['archive']['before']}` 和保留动作 `{info['archive']['after']}`。两者相同时只存一条。此库仅存动作，请在匹配的骨架上使用。"]
-    if info.get('fingers'):
+                f"[{playback_label}](Review.html) 包含 {clip['frames']} 帧 {clip['renderer']} 渲染画面（分辨率 {clip['width']} × {clip['height']}，渲染耗时 {clip['seconds']:.1f} 秒）。浏览器内支持空格键播放或暂停、左右方向键逐帧切换以及 H 键开关红色透视层。红色透视层标示重点穿入区域的近似投影与表面交线；局部关节折叠、分区内部与接缝接触保留在碰撞明细中。",
+                '',archive_line]
+    if info.get('fingers') and not scan_only:
         hand=info['fingers']
         wrist=hand['max_wrist_deg']
         lines+=['','## 手指与手腕','',
-                f"识别 {hand['controls']} 根手指骨，共 {hand['curves']} 条曲线、{hand['keys']:,} 个关键帧。原动作和保留动作的手指关键帧与左右手柄{'一致' if hand['unchanged'] else '不一致'}。",
-                f"整段手腕相对原动作的最大局部转角为左 {wrist['L']:.2f}°、右 {wrist['R']:.2f}°。手指的局部动作和整只手的朝向需要分别判断。"]
+                f"共识别 {hand['controls']} 根 MMD 手指骨骼，涉及 {hand['curves']} 条动作曲线、{hand['keys']:,} 个关键帧。经校验，保留动作与原动作的手指关键帧及左右手柄数据{'完全一致' if hand['unchanged'] else '存在差异'}。",
+                '',
+                f"整段动作中，手腕相对原动作的最大局部转角为左腕 {wrist['L']:.2f}°、右腕 {wrist['R']:.2f}°。手指校验仅核对 MMD 手指骨骼的局部曲线与手柄数据；手臂与手腕的旋转会改变整只手的空间位置与朝向，但不改变手指自身的局部曲线。"]
     if info.get('adaptive_flex') and info.get('elbow_review') is not None:
         e=info['elbow_review']
         lines+=['','## 屈肘补偿','',
-                f"手势投影引导允许肘部沿原动作展示过的屈伸方向增加补偿。正式段有 {e['frames']} 帧的单侧或双侧肘部修正超过常规 {e['limit_deg']:g}°，最大 {e['peak_deg']:.2f}°。"
-                '可用 [肘部复核表](Elbows.csv) 定位，旋转量为求值后的相对原动作偏角。']
+                f"启用投影引导时，求解器允许肘部沿原动作已呈现的屈伸方向提供额外补偿。在统计区间 {span} 内，共有 {e['frames']} 帧的单侧或双侧肘部偏转超过常规上限 {e['limit_deg']:g}°，最大偏转角为 {e['peak_deg']:.2f}°。具体帧号及求值后的相对原动作偏转角记录在 [Elbows.csv](Elbows.csv) 中。"]
     if best and info['preview']:
         lines+=['','## 重建动作','',
-                '在同一骨架启用原动作，选择 NAAC-Plugin → 工具 → 从报告重建，打开 [Repair.npz](Repair.npz)。请将 [Action.json](Action.json) 与它放在同一目录。插件检查原曲线与手柄、骨骼映射后创建可编辑动作。']
+                '如需依据报告数据重新生成修复版动作，请在结构匹配的骨架上启用原动作，于 Blender 侧栏依次选择「NAAC-Plugin → 工具 → 从报告重建」，并打开 [Repair.npz](Repair.npz)（需确保 [Action.json](Action.json) 位于同一目录）。插件在校验原始曲线、手柄及骨骼映射一致后，会生成对应的可编辑动作副本。']
     return '\n'.join(lines)+'\n'
 
 def page_template():
