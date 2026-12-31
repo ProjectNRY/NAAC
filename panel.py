@@ -5,17 +5,18 @@ import bpy
 
 from . import repair
 from .action_edit import bind
+from .mmd_surface import find_rig, rig_choices
 from .worker import load
 
 
 class CC_Settings(bpy.types.PropertyGroup):
-    iterations: bpy.props.IntProperty(name='迭代上限',min=0,max=10,default=3,
-        description='0 仅检测。每轮均重新求值并复查全身全部整数帧')
-    motion_start: bpy.props.IntProperty(name='正式动作起帧',min=0,default=1,
+    iterations: bpy.props.IntProperty(name='迭代轮次',min=1,max=10,default=3,
+        description='采用最后完成复查的一轮，可提前结束')
+    motion_start: bpy.props.IntProperty(name='统计起帧',min=0,default=1,
         description='仅用于分段统计。始终复查从 F0 到场景结束帧的动作')
-    fidelity: bpy.props.FloatProperty(name='累计偏离惩罚',min=0.,max=1.,default=.35,precision=2,
+    fidelity: bpy.props.FloatProperty(name='偏离约束',min=0.,max=1.,default=.35,precision=2,
         description='每轮用同一份原动作衡量累计骨骼偏转与三维位移。0 仅约束本轮增量')
-    visual: bpy.props.FloatProperty(name='投影保真',min=0.,max=3.,default=1.,precision=2,
+    visual: bpy.props.FloatProperty(name='投影权重',min=0.,max=3.,default=1.,precision=2,
         description='尽量保留原动作在镜头中的关节与双手相对位置。0 关闭投影引导，始终检查全身')
     directory: bpy.props.StringProperty(name='报告目录',subtype='DIR_PATH',default='//CharacterCollision',
         description='为每次报告建立单独目录。大文件写入临时目录')
@@ -23,8 +24,14 @@ class CC_Settings(bpy.types.PropertyGroup):
 
 class CC_OT_repair(bpy.types.Operator):
     bl_idname='character_collision.repair'
-    bl_label='全段检测与修复'
-    bl_description='先查 F0，再迭代生成动作副本。自动复查全段，完成时恢复原动作'
+    bl_label='检测并修复'
+    scan_only: bpy.props.BoolProperty(default=False,options={'HIDDEN','SKIP_SAVE'})
+
+    @classmethod
+    def description(cls,context,properties):
+        if properties.scan_only:
+            return '从 F0 检查到场景末帧并生成报告，不创建修复版'
+        return '逐轮复查全段，显示最后一轮，保留原动作'
 
     def execute(self,context):
         opts=context.window_manager.character_collision
@@ -34,7 +41,8 @@ class CC_OT_repair(bpy.types.Operator):
             return {'CANCELLED'}
         output=Path(bpy.path.abspath(path))/datetime.now().strftime('Run_%Y%m%d_%H%M%S_%f')
         try:
-            repair.start(context,output,iterations=opts.iterations,motion_start=opts.motion_start,
+            repair.start(context,output,iterations=0 if self.scan_only else opts.iterations,
+                         motion_start=opts.motion_start,
                          camera=context.scene.character_collision_camera,
                          fidelity=opts.fidelity,visual=opts.visual)
         except Exception as err:
@@ -45,7 +53,7 @@ class CC_OT_repair(bpy.types.Operator):
 
 class CC_OT_stop(bpy.types.Operator):
     bl_idname='character_collision.cancel'
-    bl_label='停止并恢复原动作'
+    bl_label='停止并恢复'
     bl_description='停止后台计算，恢复原动作及播放头'
     def execute(self,context):
         if repair.current: repair.current.cancel=True
@@ -65,7 +73,7 @@ class CC_OT_show_motion(bpy.types.Operator):
         try:
             info=load(Path(status['output'])/'Action.json')
             rig=context.scene.objects.get(info['rig'])
-            if (bpy.data.filepath!=info['project'] or not rig or not rig.animation_data or
+            if (bpy.data.filepath!=info['project'] or not rig or find_rig(context)!=rig or not rig.animation_data or
                     not rig.animation_data.action or rig.animation_data.action.name not in
                     {status.get('original'),status.get('preview')}):
                 raise ValueError('场景或活动动作已变化，请在动作编辑器选择动作')
@@ -83,7 +91,7 @@ class CC_OT_show_motion(bpy.types.Operator):
 
 class CC_OT_recover(bpy.types.Operator):
     bl_idname='character_collision.recover'
-    bl_label='从报告重建副本'
+    bl_label='从报告重建'
     bl_description='从已复核的 Repair.npz 重新生成动作副本，原动作须与采样时一致'
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
     filter_glob: bpy.props.StringProperty(default='*.npz',options={'HIDDEN'})
@@ -108,58 +116,200 @@ class CC_OT_recover(bpy.types.Operator):
 CLASSES=(CC_Settings,CC_OT_repair,CC_OT_stop,CC_OT_show_motion,CC_OT_recover)
 
 
-def draw(layout,context):
-    opts=context.window_manager.character_collision
+def _line(layout, title, value, icon='NONE'):
+    row=layout.row(align=True)
+    row.label(text=title,icon=icon)
+    right=row.row(align=True)
+    right.alignment='RIGHT'
+    right.label(text=str(value),translate=False)
+
+
+def _section(layout,name,title):
+    header,body=layout.panel('CC_'+name,default_closed=True)
+    header.label(text=title)
+    return body
+
+
+def _progress(layout,job):
+    state=job.state
+    phase=state['phase']
+    solving=phase=='联合求解骨骼'
+    step=job.step+int(solving)
+    labels={'采样原动作':'采样','采样动作副本':'采样','联合求解骨骼':'求解',
+            '全身复查':'复查','调整关键帧':'写入关键帧','准备采样':'检查 F0',
+            '启动全身复查':'准备复查','整理复核报告':'生成报告',
+            '存档原动作和复核动作':'存档动作','制作左右回放':'生成回放'}
+    publishing=bool(getattr(job,'reporting',False) or getattr(job,'player',None)
+                    or phase=='存档原动作和复核动作')
+    title='输出' if publishing else ('原动作' if not step else f'第 {step} 轮，共 {job.info["iterations"]} 轮')
+    seconds=int(state['seconds'])
+    _line(layout,title,f'{seconds//60:02d}:{seconds%60:02d}','TIME')
     box=layout.box()
-    box.label(text='动作复查     F0 – '+str(context.scene.frame_end))
-    job=repair.current
-    if job:
-        st=job.state
-        solving=st['phase']=='联合求解骨骼'
-        stage=job.step+int(solving)
-        box.label(text=(f"第 {stage} / {job.info['iterations']} 轮" if stage else '原动作')+'　'+st['phase'])
-        if st['total']:
-            frac=st['done']/st['total']
-            prefix='采样 ' if st['phase']=='采样与复查' else ('求解 ' if solving else '')
-            box.progress(factor=frac,type='BAR',text=f"{prefix}{st['done']} / {st['total']}　{frac:.0%}")
-            if st['phase']=='采样与复查':
-                box.progress(factor=job.measured/st['total'],type='BAR',
-                             text=f"复查 {job.measured} / {st['total']}　{job.measured/st['total']:.0%}")
-        box.label(text='请暂停编辑和播放，等待复查结束')
-        box.operator('character_collision.cancel',icon='CANCEL')
-        return
-    box.prop(opts,'iterations')
-    box.prop(opts,'motion_start')
-    if opts.iterations:
-        box.prop(context.scene,'character_collision_camera',text='主采样摄像机')
-        if not context.scene.character_collision_camera and opts.visual:
-            box.label(text='未绑定时使用 F0 正面正交视图',icon='CAMERA_DATA')
-        row=box.row(align=True)
-        row.prop(opts,'fidelity',text='累计惩罚')
-        row.prop(opts,'visual')
-    box.prop(opts,'directory',text='')
-    box.operator('character_collision.repair',text='修复动作副本' if opts.iterations else '只扫描全段',
-                 icon='ACTION')
-    box.operator('character_collision.recover',icon='FILE_FOLDER')
-    box.label(text='自动存档动作 · HTML 左右对比')
-    box.label(text='穿模 · 危险 < 2 mm · 观察 2–5 mm')
-    st=repair.last
-    if not st: return
-    panel=layout.box()
-    panel.label(text=f"{st['phase']}　{st['seconds']:.1f} s")
-    if st.get('error'):
-        panel.label(text=st['error'].strip().splitlines()[-1][:64],icon='ERROR')
-        panel.operator('wm.path_open',text='任务日志').filepath=st['work']
+    def bar(name,done,total):
+        if not total:
+            box.label(text=name)
+            return
+        fraction=min(1.,max(0.,done/total))
+        box.progress(factor=fraction,type='BAR',text=f'{name}  {fraction:.0%}')
+    if phase=='采样与复查':
+        bar('采样',state['done'],state['total'])
+        bar('复查',job.measured,state['total'])
     else:
-        panel.label(text=f"保留第 {st['best']} 轮 · 已恢复原动作" if st.get('source_restored')
-                    else '请检查当前活动动作')
-        if st.get('summary'):
-            brief=st['summary']
-            panel.label(text=f"相交 {brief['cross']['frames']} 帧 · 近距 {brief['danger']['frames']} 帧")
-            panel.label(text=f"图距 > 2 相交 {brief['far_cross']['frames']} 帧")
-        panel.operator('wm.path_open',text='播放左右对比与报告',icon='PLAY').filepath=str(Path(st['output'])/'Review.html')
-        panel.operator('wm.path_open',text='打开动作与报告目录',icon='FILE_FOLDER').filepath=st['output']
-        if st.get('preview'):
-            row=panel.row(align=True)
-            row.operator('character_collision.show_motion',text='原动作').preview=False
-            row.operator('character_collision.show_motion',text='修复副本').preview=True
+        bar(labels.get(phase,phase),state['done'],state['total'])
+    row=layout.row()
+    row.scale_y=1.25
+    row.enabled=not job.cancel
+    row.operator('character_collision.cancel',text='正在停止' if job.cancel else '停止并恢复',icon='CANCEL')
+
+
+def _result(layout,context,rig,state,ready):
+    if not state or state.get('project',bpy.data.filepath)!=bpy.data.filepath:
+        return
+    if state.get('rig') and (not rig or rig.name!=state['rig']):
+        return
+    box=layout.box()
+    if state.get('phase')=='已取消':
+        box.label(text='已停止' if not state.get('source_restored') else '已恢复原动作',icon='CANCEL')
+        return
+    if state.get('error'):
+        box.label(text='任务中止',icon='ERROR')
+        message=state['error'].strip().splitlines()[-1].split(': ',1)[-1]
+        # Keep the short reason readable in a narrow sidebar.
+        import textwrap
+        for line in textwrap.wrap(message,width=max(11,context.region.width//15),max_lines=3,placeholder='…'):
+            box.label(text=line,translate=False)
+        box.operator('wm.path_open',text='打开日志',icon='FILE_FOLDER').filepath=state['work']
+        return
+    selected=state.get('preview')
+    title='检测结果' if state.get('scan_only') else ('已采用第 %d 轮'%state['best'] if selected else '保留原动作')
+    seconds=round(state['seconds'])
+    duration=f'{seconds//60} 分 {seconds%60:02d} 秒' if seconds>=60 else f'{seconds} 秒'
+    _line(box,title,duration,'CHECKMARK')
+    if selected:
+        action=rig.animation_data.action if rig and rig.animation_data else None
+        active=action.name if action else ''
+        row=box.row(align=True)
+        row.enabled=ready and active in {state['original'],selected}
+        for name,text,preview in ((state['original'],'原动作',False),(selected,'修复版',True)):
+            cell=row.row(align=True)
+            cell.enabled=name in bpy.data.actions and name!=active
+            cell.operator('character_collision.show_motion',text=text,depress=name==active).preview=preview
+        if state.get('notice'):
+            box.label(text='未自动切换动作',icon='INFO')
+    brief=state.get('summary')
+    if brief:
+        before=state.get('before',{})
+        for key,name in [('cross','相交'),('alerts','危险近距')]:
+            field=key if key in brief else 'danger'
+            orig=before.get(field,{}).get('frames')
+            new=brief[field]['frames']
+            value=f'{orig:,} → {new:,} 帧' if selected and orig is not None else f'{new:,} 帧'
+            _line(box,name,value)
+        folded=brief.get('static_near',{}).get('pairs',0)
+        if folded:
+            _line(box,'重复近距已折叠',f'{folded:,} 组')
+    row=box.row(align=True)
+    row.scale_y=1.15
+    report=state.get('report_file') or Path(state['output'])/'Review.html'
+    row.operator('wm.path_open',text='打开报告',icon='FILE_TEXT').filepath=str(report)
+    row.operator('wm.path_open',text='',icon='FILE_FOLDER').filepath=state['output']
+
+
+def _single(layout,info):
+    box=layout.box()
+    _line(box,f"F{info['frame']}  单帧检查",f"{info['elapsed']:.2f} 秒")
+    _line(box,'相交',f"{info['crossings']:,} 对")
+    folded=info.get('folded',0)
+    _line(box,'危险近距',f"{info['near_pairs']-folded} 组")
+    if info['frame'] and info.get('baseline_hits'):
+        box.label(text=f"F0 相交 {info['baseline_hits']} 对",icon='ERROR')
+    if 'patches' in info:
+        from .priority import peaks,title
+        main=peaks(info['patches'])
+        for e in sorted(main.values(),key=lambda item:-item['area'])[:3]:
+            _line(box,title(e).replace(' / ','与'),f"{e['area']*.01:.1f} cm²")
+    details=_section(layout,'ContactDetails','单帧明细')
+    if details is not None:
+        _line(details,info['rig'],f"{info['faces']:,} 面")
+        for r in info['rows']:
+            if r.get('static_near') or (not r['crossings'] and r['distance']>=2):
+                continue
+            value=f"{r['crossings']:,} 对" if r['crossings'] else f"{r['distance']:.3f} mm"
+            _line(details,r['name'].replace(' / ','与'),value)
+    if folded:
+        static=_section(layout,'StaticNear',f'重复近距  {folded} 组')
+        if static is not None:
+            for r in info['rows']:
+                if r.get('static_near'):
+                    _line(static,r['name'].replace(' / ','与'),f"{r['distance']:.3f} mm")
+
+def draw(layout,context,scan=None):
+    layout.use_property_decorate=False
+    if repair.current:
+        _progress(layout,repair.current)
+        return
+    opts=context.window_manager.character_collision
+    scene=context.scene
+    choices=rig_choices(scene)
+    try:
+        rig=find_rig(context,choices)
+    except ValueError:
+        rig=None
+    action=rig.animation_data.action if rig and rig.animation_data else None
+    ready=context.mode=='OBJECT' and not (context.screen and context.screen.is_animation_playing)
+    top=layout.column(align=True)
+    if len(choices)>1:
+        top.prop(scene,'character_collision_target',text='骨架',icon='ARMATURE_DATA')
+    else:
+        _line(top,'骨架',rig.name if rig else '未识别','ARMATURE_DATA')
+    _line(top,'动作',action.name if action else '未绑定','ACTION')
+    _line(top,'范围',f'F0 – F{scene.frame_end}','PREVIEW_RANGE')
+    layout.separator(factor=.5)
+    config=layout.column(align=True)
+    config.use_property_split=True
+    config.prop(opts,'iterations')
+    config.prop(scene,'character_collision_camera',text='参考相机')
+    if not scene.character_collision_camera and opts.visual:
+        row=config.row()
+        row.alignment='RIGHT'
+        row.label(text='正面视图',icon='ORIENTATION_VIEW')
+    reason=''
+    if not ready:
+        reason='请切到物体模式' if context.mode!='OBJECT' else '请暂停播放'
+    elif not rig:
+        reason='请选择角色骨架' if choices else '未找到角色骨架'
+    elif not action:
+        reason='请先绑定动作'
+    elif scene.frame_end<max(1,opts.motion_start):
+        reason='统计起帧超出范围'
+    elif not opts.directory or (opts.directory.startswith('//') and not bpy.data.filepath):
+        reason='请设置报告目录'
+    if reason:
+        layout.label(text=reason,icon='INFO')
+    buttons=layout.column(align=True)
+    buttons.enabled=not reason
+    primary=buttons.row(align=True)
+    primary.scale_y=1.45
+    primary.operator('character_collision.repair',icon='PLAY').scan_only=False
+    buttons.operator('character_collision.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
+    _result(layout,context,rig,repair.last,ready)
+    advanced=_section(layout,'Options','高级设置')
+    if advanced is not None:
+        col=advanced.column(align=True)
+        col.use_property_split=True
+        col.prop(opts,'fidelity',slider=True)
+        col.prop(opts,'visual',slider=True)
+        col.prop(opts,'motion_start')
+        advanced.label(text='报告目录')
+        advanced.prop(opts,'directory',text='')
+    tools=_section(layout,'Tools','工具')
+    if tools is not None:
+        row=tools.row(align=True)
+        row.enabled=ready and bool(rig)
+        row.operator('character_collision.scan_body',text='检查当前帧').current=True
+        row.operator('character_collision.scan_body',text='检查 F0').current=False
+        row=tools.row()
+        row.enabled=ready and bool(action)
+        row.operator('character_collision.recover',icon='RECOVER_LAST')
+        if scan and rig and scan['rig']==rig.name:
+            _single(tools,scan)

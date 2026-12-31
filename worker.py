@@ -11,11 +11,11 @@ if __name__=='__main__':
     __package__=Path(__file__).resolve().parent.name
 
 import numpy as np
-from .contact import Detector
+from .contact import Detector, StaticNear
 from .kinematics import Sample, norm
 from . import markers
 from .patches import PatchMap
-from .anatomy import records, severity, changed, EDGES
+from .anatomy import records, severity, changed, repeat_warning, EDGES
 from .motion import MotionFit, movers
 from .guidance import Screen
 from .priority import summarize
@@ -65,11 +65,15 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
         d.x=np.load(d.src/'Positions.npy',mmap_mode='r')
         d.f=np.load(d.src/'Faces.npy',mmap_mode='r')
         d.n=len(d.x)
+    source=base if base is not None else d
+    initial=det.contacts(source.x[0],source.f[0])
+    reference=StaticNear(source.f[0],initial)
     def one(t):
-        h=det.contacts(d.x[t],d.f[t])
+        h=initial if not t and source is d else det.contacts(d.x[t],d.f[t])
         patches=pm.measure(t,h,detail=True)
         overlay=markers.extract(d,t,patches)
-        return records(pm,t,h,patches,clearance_normals=clearance_normals),markers.compact(patches),overlay
+        return records(pm,t,h,patches,clearance_normals=clearance_normals,
+                       reference=reference),markers.compact(patches),overlay
     rows,patches,marks=[],[],[]
     waiting=0.
     ready=0 if stream else d.n
@@ -105,7 +109,7 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
         if set(verified.joints)!=set(pm.joints):
             progress('关节活动范围更新，重新复查',0,full.n)
             rows,patches,full,_,_=measure(full,lambda _,i,n:progress('关节变化，重新复查',i,n),
-                                           spacing,clearance_normals=clearance_normals)
+                                           spacing,base=base,clearance_normals=clearance_normals)
             return rows,patches,full,waiting,True
         d=full
     markers.write(d.src,marks)
@@ -123,7 +127,11 @@ def metrics(series,original,motion_start):
          (e['grade']=='crossing' and severity(original[e['frame']].get((e['a'],e['b'])))<3)]
     worse=[e for e in primary if diff(e)=='worse' and
            severity(original[e['frame']].get((e['a'],e['b'])))==3]
+    def repeat(e):
+        return repeat_warning(original[e['frame']].get((e['a'],e['b'])),e)
     return dict(cross=count(primary,'crossing'),danger=count(primary,'danger'),
+                alerts=count([e for e in primary if e['grade']=='danger' and not repeat(e)],'danger'),
+                static_near=count([e for e in events if e['grade']=='danger' and repeat(e)],'danger'),
                 watch=count(primary,'watch'),all_cross=count(events,'crossing'),
                 far_cross=count([e for e in primary if e['distance']>2],'crossing'),
                 far_danger=count([e for e in primary if e['distance']>2],'danger'),
@@ -188,22 +196,19 @@ def run(folder,step,*,stream=False):
                  capture_detail=d.meta.get('timings'),
                  pipelined=stream,waiting_seconds=waiting,rescanned=rescanned,
                  screen=projection,screen_units='px' if screen.camera else 'mm')
-    best=step
     if step:
-        history=[load(folder/str(i)/'Metrics.json') for i in range(step)]
-        best=min([*history,stats],key=lambda e:e['cost'])['step']
         previous=read_series(folder/str(step-1)) if step>1 else original
         changes=[(t,*k,changed(previous[t].get(k),e)) for t,g in enumerate(series)
                  for k,e in g.items() if severity(e)>=2 and changed(previous[t].get(k),e) in ('new','worse')]
         save(src/'Regressions.json',changes)
         stats['new_vs_previous']=sum(1 for *_,c in changes if c=='new')
-    stats['best']=best
+    # Kept for existing report readers. Cost is diagnostic only.
+    stats['best']=step
     stats['next']=False
     stats['reason']='达到迭代上限'
     if step<config['iterations']:
         progress('联合求解骨骼',0,100)
-        # Keep the best complete take, but also feed a new regression into
-        # the next proposal so an intermediate conflict can be repaired.
+        # Continue from the latest measured pose, including its regressions.
         prior={}
         if step:
             with np.load(src/'Edits.npz') as z: prior={k:z[k] for k in z.files}

@@ -1,468 +1,213 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>人物自碰撞 · 动作复核</title>
-<style>
-:root{font:15px/1.6 "Microsoft YaHei UI",system-ui,sans-serif;color:#e0e6ee;background:#11151c;--line:#303843;--p:#1c222c;--dim:#a8b6c8;--safe:#81e3c4;--bad:#ff978e}
-*{box-sizing:border-box}body{margin:0 auto;max-width:1450px;padding:30px clamp(14px,4vw,64px) 60px}h1{font-size:29px;letter-spacing:.03em;margin:4px 0 9px}h2{font-size:19px;margin:30px 0 10px}p{color:var(--dim);margin:7px 0 14px}a{color:var(--safe);text-decoration:none;margin-right:14px}a:hover{text-decoration:underline}.kicker{font:600 12px/1.7 system-ui;color:#9aadc3;letter-spacing:.13em}#counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;margin:20px 0}article{border:1px solid var(--line);padding:14px 19px;border-radius:9px;background:var(--p)}article span{color:var(--dim);font-size:13px}article b{display:block;font-size:27px;font-variant-numeric:tabular-nums}article small{font:15px system-ui;color:var(--dim)}button,input,select{border:1px solid #424e5f;background:#1e2530;border-radius:7px;color:#e9eff9;padding:8px 12px;font:inherit}button,select{cursor:pointer}button:hover,button.on{border-color:var(--safe);color:var(--safe)}.tools{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:12px 0}#hits{margin-left:auto;color:var(--dim)}.scroll{overflow:auto;border:1px solid var(--line);border-radius:9px;max-height:520px}table{border-spacing:0;width:100%;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums}td,th{padding:9px 13px;text-align:right;border-bottom:1px solid #303843}th{position:sticky;top:0;text-align:right;color:var(--dim);font-weight:500;background:#232c38}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}tr:hover td{background:#202835}.ok{color:var(--safe)}.bad{color:var(--bad)}.near{color:#edc183}.note{font-size:13px}#plot{height:135px;width:100%;border:1px solid var(--line);border-radius:9px;background:#161d26;cursor:crosshair;display:block}#track{font-variant-numeric:tabular-nums;min-height:24px}.zero{color:var(--dim)}[hidden]{display:none!important}input[type=number]{width:114px}#frameinfo{margin:15px 0 10px;color:var(--safe)}strong{color:#e7edf7}</style>
-<style>
-html{color-scheme:dark;scrollbar-color:#45566d #191f29}
-body{max-width:1660px;padding:16px clamp(12px,2.1vw,38px) 54px;background:#10151d;--line:#2a3544;--safe:#71dec2}
-header{display:flex;align-items:center;gap:20px;justify-content:space-between;margin:0 0 14px}
-header h1{font-size:21px;letter-spacing:.01em;margin:0;display:flex;align-items:center;gap:11px}
-header h1 svg{width:31px;height:31px}
-header nav{font-size:13px;display:flex;gap:16px;flex-wrap:wrap}
-header nav a{margin:0;color:#bbcbdc}header nav a:hover{color:var(--safe)}
-header .meta{font:13px/1.4 'Segoe UI',sans-serif;color:#9fadc0;margin:0 0 0 auto;white-space:nowrap}
-button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid #83ead0;outline-offset:2px}
-button,select,input{padding:6px 10px;font-size:14px;line-height:1.4}
-button{display:inline-flex;align-items:center;justify-content:center;gap:6px}
-button svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
-button.active{color:#8dead3;background:#203d38;border-color:#3e7d70}
-#desk{display:grid;grid-template-columns:minmax(0,min(calc(100% - 362px),max(660px,calc((100vh - 310px) * 1.6)))) minmax(342px,1fr);gap:16px;align-items:stretch}
-#watch{min-width:0}#screen{background:#323944;border:1px solid #435064;border-radius:12px;overflow:hidden;position:relative}
-#video{display:block;width:100%;height:auto;aspect-ratio:1.6;touch-action:none;cursor:zoom-in}
-#video.zoomed{cursor:grab}#video.drag{cursor:grabbing}
-#compare{display:grid;grid-template-columns:1fr 1fr;background:#1c2430;gap:1px}
-#compare>div{display:flex;align-items:center;gap:10px;min-width:0;height:44px;padding:0 14px;font-weight:600;border-top:2px solid #ff908c}
-#compare>div+div{border-color:var(--safe);border-left:1px solid var(--line)}
-#compare .act{font:12px Consolas,monospace;font-weight:400;color:#99abc1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-#compare output{font:600 14px 'Segoe UI',sans-serif;margin-left:auto;white-space:nowrap}
-#traceA,.orig{color:#ff9b96}#traceB,.fit{color:var(--safe)}
-#busy{position:absolute;inset:44px 0 0;display:grid;place-items:center;background:#222c3a;color:#c2d5e4}
-#cursorBar{display:flex;align-items:center;gap:8px;padding:10px 0 7px;flex-wrap:wrap}
-#cursorBar button,#cursorBar select,#cursorBar input{height:34px}#cursorBar button{min-width:32px;padding:5px 8px}
-#cursorBar #play{background:#78e0c6;color:#0d2c26;border-color:#78e0c6;min-width:77px;font-weight:600}
-#cursorBar #play:hover{background:#a1f6dc}#cursorBar button:hover{background:#253448}
-#cursorBar #red.active{color:#ffaba3;border-color:#9d5558;background:#39282e}
-#cursorBar #seek{width:70px;padding:4px 4px;text-align:center;font:15px Consolas,monospace}
-#cursorBar .t{font:14px Consolas,monospace;color:#aabbd0}
-#cursorBar #red{margin-left:auto}
-#scrub{margin:0;width:100%;height:14px;accent-color:#7ae3c6;cursor:pointer;padding:0;display:block}
-#plot{height:65px;border-radius:7px;touch-action:none}
-#ruler{display:flex;align-items:center;gap:16px;font-size:12px;line-height:20px;padding:4px 1px}
-#track{margin:0 0 0 auto;font-size:12px;min-height:20px;color:#b2c2d3}
-aside{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;border:1px solid #303d4c;border-radius:12px;background:#171e29}
-#current{padding:14px 15px;background:#1c2532;border-bottom:1px solid var(--line)}
-#current h2,.spread h2{margin:0;font-size:16px}
-.spread{display:flex;justify-content:space-between;align-items:center;gap:8px}
-#clock{font:13px Consolas,monospace;color:#aabdd6}
-#live{max-height:153px;overflow:auto;margin:6px 0}
-#live table{font-size:13px}#live th,#live td{padding:4px 1px;text-align:right;background:transparent}
-#live th{position:static;color:#97abc4}
-#live th:first-child,#live td:first-child{text-align:left}
-#live td:nth-child(2){color:#ffb4ae}#live td:nth-child(3){color:#83dfc4}
-#current p,#chooser p{font-size:13px;color:#b6c6da;margin:5px 0 0}
-#chooser{padding:12px 14px 9px}#chooser select{width:100%;min-width:0;font-size:13px}
-#chooser button{white-space:nowrap;font-size:13px}
-#chooser .spread{margin-bottom:7px}
-#series{flex:1;min-height:128px;overflow-y:auto;height:0}
-@media(min-width:901px){aside{contain:size}#series{flex:1 1 0px;min-height:64px}#live{height:152px}#current{flex-shrink:0}}
-#series button{border:none;border-top:1px solid #2a3543;background:transparent;border-radius:0;width:100%;display:flex;justify-content:space-between;text-align:left;padding:10px 14px;gap:8px}
-#series button:hover,#series button.sel{background:#213342}
-#series button.sel{box-shadow:inset 3px 0 0 var(--safe)}
-#series button span{font-weight:500;font-size:14px}#series small{display:block;margin-top:3px;color:#9caec3;font:13px Consolas,"Microsoft YaHei UI",sans-serif}
-#series output{font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
-#series p{padding:12px 16px}
-#repeatRow{display:flex;gap:12px;font-size:13px;margin:0 14px 10px;align-items:center;color:#afc0d3}input[type=checkbox]{accent-color:#76ddc0}
-#hands{padding:12px 14px;border-top:1px solid #344151;font-size:13px;color:#acc3d4}
-#desc{margin:15px 0 0}#counts{margin:12px 0}#counts article{padding:10px 15px}
-#counts article b{font-size:23px}
-#flow{font-size:14px}.scroll tr.pick{cursor:pointer}tr.pick td:first-child{color:#8ce5cc}
-#shortcuts{color:#8597b0;font-size:12px;text-align:center;margin:6px 0 0}
-#desk:fullscreen{background:#10151d;width:100%;padding:12px;height:100vh;grid-template-columns:minmax(0,min(calc(100% - 360px),calc((100vh - 230px)*1.6))) minmax(340px,1fr);align-content:center}
-#desk:fullscreen #shortcuts{display:none}
-@media(max-width:1150px),(max-height:750px){#desk{grid-template-columns:minmax(0,1fr) 316px;gap:12px}header nav{gap:10px}header .meta{display:none}#compare .act{display:none}#cursorBar{gap:5px}#cursorBar button{font-size:13px}#ruler{gap:8px}}
-@media(max-width:900px){#desk,#desk:fullscreen{display:block}aside{margin-top:12px}#series{height:250px;flex:none}header{flex-wrap:wrap;gap:6px}header h1{font-size:18px}#desk:fullscreen{overflow:auto}#cursorBar #red{margin-left:0}#ruler{flex-wrap:wrap}#ruler #track{margin:0}#shortcuts{display:none}#compare>div{font-size:13px;gap:4px;padding:0 7px}#compare output{font-size:12px}}
-</style><header>
-<h1><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#203444"/><path d="M7 8h7l4 16h7" stroke="#ff948b" stroke-width="2.7" stroke-linecap="round"/><path d="M7 24h6l6-16h6" stroke="#74efd0" stroke-width="2.7" stroke-linecap="round"/></svg>人物自碰撞<span style="color:#536176">/</span>动作复核</h1>
-<p class="meta" id="meta"></p>
-<nav><a href="#detail">数据明细 ↓</a><a id="archive" href="Actions.blend" download>双动作库 ↗</a><a href="README.md">报告说明</a><a href="Report.json">JSON</a></nav></header>
-<section id="desk">
-<div id="watch">
-<div id="screen">
-<div id="compare"><div>修复前<span class="act" id="nameA"></span><output id="traceA"></output></div><div>修复后<span class="act" id="nameB"></span><output id="traceB"></output></div></div>
-<canvas id="video" width="1536" height="960" aria-label="原动作和保留动作同步回放。滚轮放大，拖动平移，双击复位"></canvas><div id="busy">正在读取回放…</div></div>
-<div id="cursorBar">
-<button id="start" title="从第一帧播放" aria-label="从头播放"><svg viewBox="0 0 20 20"><path d="M4 4v12M16 4L7 10l9 6z"/></svg>从头</button>
-<button id="prev" title="上一帧" aria-label="上一帧"><svg viewBox="0 0 20 20"><path d="M13 4l-6 6 6 6"/></svg></button>
-<button id="play">▶ 播放</button>
-<button id="next" title="下一帧" aria-label="下一帧"><svg viewBox="0 0 20 20"><path d="M7 4l6 6-6 6"/></svg></button>
-<span class="t">F</span><input aria-label="当前帧" id="seek" type="number" min="0"><span id="last" class="t"></span>
-<select id="rate" aria-label="播放速度"><option value="0.25">¼ 速</option><option value="0.5">½ 速</option><option value="1" selected>原速</option><option value="1.5">1.5 倍</option><option value="2">2 倍</option></select>
-<button id="red" class="active" aria-pressed="true" title="红色透视 (H)">红色透视</button>
-<button id="zoom" title="同步放大，双击画面复位">1×</button>
-<button id="expand" aria-label="全屏" title="全屏"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5M8 17H3v-5"/></svg></button>
-</div>
-<input id="scrub" type="range" min="0" step="1" value="0" aria-label="逐帧拖动">
-<div id="ruler"><span class="orig">● 修复前</span><span class="fit">● 修复后</span><span class="zero">最大单片面积</span><p id="track"></p></div>
-<canvas id="plot" aria-label="面积曲线，点击定位帧"></canvas>
-<p id="shortcuts">空格 播放 / 暂停　 ← → 逐帧　 H 红色透视　 滚轮 同步放大　 拖动 平移　 双击 复位</p>
-</div>
-<aside><div id="current"><div class="spread"><h2 id="now">当前帧</h2><span id="clock"></span></div>
-<div id="live"></div><p id="wrist"></p><p id="projection"></p><p id="why"></p></div>
-<div id="chooser"><div class="spread"><h2>定位复核</h2><span class="zero" id="qty"></span></div>
-<div class="spread"><select id="category" aria-label="选择复核区间">
-<option value="50">原穿入 ≥ 50 cm²</option><option value="100">原穿入 ≥ 100 cm²</option><option value="25">原穿入 ≥ 25 cm²</option><option value="before">修复前所有穿模</option>
-<option value="inside">完全没入</option><option value="left">仍有穿模</option><option value="far">图距大于 2 的残留</option><option value="danger">不足 2 mm 的近距</option>
-<option value="regress">新增或加重</option><option value="mm">最大位移</option><option value="angle">最大骨骼转角</option><option value="accel">位移急变</option>
-<option value="wrists">镜头中腕部偏移</option><option value="pair">双腕相对位置变化</option><option value="palms">双手相对位置变化</option>
-</select><button id="order">按时间排</button></div></div>
-<div id="repeatRow"><label><input id="loop" type="checkbox">循环所选区间</label><span id="range"></span></div>
-<div id="series"></div>
-<div id="hands"></div>
-</aside></section>
-<section id="detail">
-<p id="desc"></p>
-<div id="counts"></div><p id="flow"></p>
-<nav><a href="Remaining.csv">剩余区间</a><a href="Regressions.csv">新增与加重</a><a href="Keys.csv">关键帧</a><a href="Review.csv">幅度排名</a><a href="Iterations.csv">迭代耗时</a></nav><p class="note">点击表格行定位代表帧。红色仅显示重点穿入部分和交线，局部关节、分区内部与接缝在明细中单列。折线高度按面积平方根显示。</p><h2>接触复核</h2><div class="tools" id="tabs"></div>
-<div class="tools"><input id="q" placeholder="部位或 MMD 分区代码" aria-label="查找部位">
-<select id="grade" aria-label="修复后等级"><option value="">修复后全部等级</option><option>穿模</option><option>危险距离</option><option>观察</option><option>无命中</option></select>
-<select id="far" aria-label="图距离"><option value="all">全部图距离</option><option value="far">大于 2</option><option value="two">等于 2</option><option value="one">不超过 1</option></select>
-<input id="frame" type="number" min="0" placeholder="帧号" aria-label="定位帧"><button id="clear">清空筛选</button><span id="hits"></span></div>
-<p id="frameinfo" hidden></p>
-<div class="scroll"><table><thead><tr><th>帧段</th><th>部位</th><th>图距</th><th>分类</th><th>处理状态</th><th>结果</th><th>代表帧</th><th>原等级 → 现等级</th><th>面积 cm²</th><th>现间距 mm</th><th>尝试轮次</th></tr></thead><tbody id="list"></tbody></table></div>
-<p class="note">区间行按风险排序，面积比较使用同一代表帧。危险距离为未相交但小于 2 mm，观察区为 2–5 mm。无命中按空值显示。参考姿态、局部折叠及接缝可在单列中查看。</p>
-<h2>动作幅度 · 建议人工复看</h2><div class="tools" id="mode"></div>
-<div class="scroll"><table><thead><tr><th>帧</th><th>最大位移关节</th><th>位移 mm</th><th>控制骨</th><th>转角 °</th><th>位移变化 mm/帧</th><th>二阶差分 mm/帧²</th></tr></thead><tbody id="motion"></tbody></table></div>
-<h2>每轮效果与用时</h2><p class="note" id="guidance"></p>
-<div class="scroll"><table><thead><tr><th>轮次</th><th>相交帧</th><th>危险距离帧</th><th>图距 &gt;2 相交帧</th><th>新增相交帧对</th><th>最大 cm²</th><th>采样 s</th><th>检测 s</th><th>求解及读写 s</th></tr></thead><tbody id="rounds"></tbody></table></div>
-<p class="note">每轮均检查从 F0 到场景末帧的全身求值网格。相交和近距可在同一帧的不同部位同时出现。此报告不判定子帧、衣物厚度、布料勾粘或镜头中的动作自然度。</p>
-</section><script id="media" type="application/json">__FRAMES__</script><script id="data" type="application/json">__DATA__</script>
-<script>
-const $=id=>document.getElementById(id),d=JSON.parse($('data').textContent),c=d.config,H=d.history,A=H[0],B=H[c.best];
-const fix=(x,n=2)=>x==null?'—':Number(x).toFixed(n),frame=t=>'F'+t;
-$('flow').textContent='按正式段的帧和部位组合计数，已达标 '+c.flow.resolved+' 组，仍相交 '+B.cross.pairs+' 组。危险近距 '+B.danger.pairs+' 组中，'+c.flow.cross_to_danger+' 组从穿模转为近距，'+c.flow.danger_to_danger+' 组仍在近距内，'+c.flow.new_danger+' 组新增。缺少可用控制骨 '+c.flow.blocked+' 组，未尝试 '+c.flow.untried+' 组。';
-$('desc').textContent=c.rig+'　·　正式动作 F'+c.motion_start+'–'+c.end+'　·　'+fix(c.fps,2)+' fps　·　已复核 '+(H.length-1)+' 轮　·　采用第 '+c.best+' 轮　·　'+fix(c.wall_seconds,1)+' 秒';
-for(const [title,read] of [['相交帧',v=>v.cross.frames],['图距 > 2 相交帧',v=>v.far_cross.frames],['危险距离帧',v=>v.danger.frames],['≥ 50 cm² 帧',v=>v.area_bands.find(e=>e.cm2==50).frames],['最大单片 cm²',v=>fix(v.largest_cm2,1)]]){
- const box=document.createElement('article');box.innerHTML='<span>'+title+'</span><b><small>'+read(A)+' → </small>'+read(B)+'</b>';$('counts').append(box)}
-const pages=JSON.parse($('media').textContent);$('media').remove();$('data').remove();
-const player=$('video'),g=player.getContext('2d',{alpha:false}),P=c.playback;
-$('guidance').textContent='主采样视图 '+(c.camera||'F0 正面正交')+' · 累计惩罚 '+fix(c.fidelity)+' · 投影保真 '+fix(c.visual)+'。回放显示正面全身。采样与检测并行时，用时有重叠。';
-const projectionLink=document.createElement('a');projectionLink.href='Projection.csv';projectionLink.textContent='逐帧投影偏移';$('guidance').append(projectionLink);
-const n=pages.length, fps=P.fps, W=P.width, Ht=P.height, mid=W/2;
-player.width=W;player.height=Ht;
-$('meta').textContent=P.renderer+'   ·   F0–'+(n-1)+'   ·   '+fix(fps,fps%1?2:0)+' fps   ·   '+fix(n/fps,2)+' 秒';
-$('archive').hidden=!c.archive;
-$('nameA').textContent=c.action;$('nameB').textContent=c.preview||'沿用原动作';
-$('seek').max=$('scrub').max=n-1;$('last').textContent='/ '+(n-1);
-$('hands').textContent=c.fingers&&c.fingers.curves?(c.fingers.unchanged?'✓ 手指曲线一致':'手指需要复查')+'　'+c.fingers.controls+' 根骨骼 · '+c.fingers.curves+' 条曲线 · '+c.fingers.keys.toLocaleString()+' 个关键帧':'本次没有可核对的独立手指曲线';
-if(c.fingers?.max_wrist_deg){const p=document.createElement('div');p.textContent='手腕最大转角　左 '+fix(c.fingers.max_wrist_deg.L,1)+'° · 右 '+fix(c.fingers.max_wrist_deg.R,1)+'°';$('hands').append(p)}
-const rawTime=t=>fix(t/fps,3)+' s';
-const area=a=>a>0&&a<.01?'<0.01':fix(a);
-const rank=x=>x.policy==='strict';
-const relevant=d.rows.map(row=>row.filter(rank).sort((a,b)=>Math.max(b.before_area,b.after_area)-Math.max(a.before_area,a.after_area)));
-const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
-let time=0, shown=-1, playing=false, speed=1, origin=0, offset=0, tickId=0;
-let series=[], selected=null, chronological=false, hover=null, scale=1, dx=0,dy=0, drag=null, red=true;
-const cache=new Map();
-function pathFor(encoded,step){
- if(!encoded)return null;
- const s=atob(encoded),path=new Path2D();
- const v=i=>(s.charCodeAt(i)+256*s.charCodeAt(i+1))/16;
- for(let i=0;i<s.length;i+=step){
-  path.moveTo(v(i),v(i+2));path.lineTo(v(i+4),v(i+6));
-  if(step===12){path.lineTo(v(i+8),v(i+10));path.closePath()}
- }
- return path;
-}
-function load(t){
- if(t<0||t>=n)return;
- if(cache.has(t))return cache.get(t);
- const item={img:new Image(),ready:false,paths:null};
- cache.set(t,item);
- item.img.decoding='async';
- item.img.onload=()=>{
-   item.ready=true;
-   if(t===time)present(t);
- };
- item.img.onerror=()=>{if(t===time){pause();$('busy').hidden=false;$('busy').textContent='无法加载 F'+t+' 的画面'}};
- item.img.src='data:image/'+P.ext+';base64,'+pages[t][0];
- return item;
-}
-function resident(t){
- const count=playing?8:4;
- for(const k of cache.keys())if(k<t-3||k>t+count+1)cache.delete(k);
- const item=load(t);
- if(item.ready)present(t);
- for(let k=1;k<=count;k++)load(t+k);
- if(!playing){load(t-1);load(t-2)}
-}
-function paint(t){
- const item=cache.get(t);if(!item||!item.ready)return;
- if(scale===1)g.drawImage(item.img,0,0);
- if(red&&!item.paths)item.paths=pages[t].slice(1).map((p,i)=>pathFor(p,i%2===0?12:8));
- for(let j=0;j<2;j++){
-  const x=j*mid,cx=x+mid/2,cy=Ht/2;
-  g.save();g.beginPath();g.rect(x,0,mid,Ht);g.clip();
-  g.translate(cx+dx,cy+dy);g.scale(scale,scale);g.translate(-cx,-cy);
-  if(scale!==1)g.drawImage(item.img,0,0);
-  if(red){
-   const fill=item.paths[j*2],line=item.paths[j*2+1];
-   if(fill){g.fillStyle='rgba(255,41,60,.78)';g.fill(fill)}
-   if(line){
-    g.lineJoin='round';g.lineCap='round';
-    g.strokeStyle='rgba(124,6,23,.94)';g.lineWidth=3.1/Math.sqrt(scale);g.stroke(line);
-    g.strokeStyle='#ff7065';g.lineWidth=1.55/Math.sqrt(scale);g.stroke(line)
-   }
-  }
-  g.restore()
- }
- g.fillStyle='#131c26';g.fillRect(mid-1,0,2,Ht)
-}
-const infoTable=document.createElement('table');
-infoTable.innerHTML='<thead><tr><th>部位</th><th>修复前</th><th>修复后</th></tr></thead><tbody></tbody>';
-$('live').append(infoTable);
-const liveBody=infoTable.tBodies[0];
-function value(e,k){
- const grade=e[k],m=e[k+'_area'],gap=e[k+'_gap'];
- if(grade==='穿模')return m>0?area(m)+' cm²':'相交';
- if(grade==='无命中')return '—';
- return (grade==='危险距离'?'! ':'')+fix(gap,2)+' mm'
-}
-function present(t){
- if(t!==time)return;
- shown=t;paint(t);$('busy').hidden=true;
- $('seek').value=t;$('scrub').value=t;
- $('traceA').textContent=area(d.plot[t][0])+' cm²';$('traceB').textContent=area(d.plot[t][1])+' cm²';
- $('now').textContent=frame(t)+(t<c.motion_start?' · 预备段':' · 正式动作');
- $('clock').textContent=rawTime(t);
- const rows=relevant[t].filter(e=>e.before==='穿模'||e.after==='穿模'||e.before==='危险距离'||e.after==='危险距离');
- liveBody.replaceChildren();
- for(const e of rows){
-  const row=liveBody.insertRow();
-  row.insertCell().textContent=e.name;
-  for(const k of ['before','after']){
-   const cell=row.insertCell();cell.textContent=value(e,k);
-   if(e[k]==='危险距离')cell.style.color='#ffce8c'
-  }
- }
- if(!rows.length){const cell=liveBody.insertRow().insertCell();cell.colSpan=3;cell.textContent='本帧无重点相交或危险近距'}
- const trace=d.trace[t];
- const pp=d.screen_delta?.[t];
- $('projection').textContent=pp?'投影偏移　左腕 '+fix(pp[0],1)+' · 右腕 '+fix(pp[1],1)+' · 双腕相对 '+fix(pp[2],1)+' · 双手相对 '+fix(pp[3],1)+' '+c.projection_unit:'';
- $('wrist').textContent=trace?'腕部位移　左 '+fix(trace[0],1)+' · 右 '+fix(trace[1],1)+' mm':'';
- $('why').textContent=rows.some(e=>e.kind==='contained')?'完全没入，红色填充可透视显示。':rows.some(e=>e.result==='new'||e.result==='worse')?'此帧有新增或加重的接触。':'面积按单片计，! 表示间距不足 2 mm。';
- for(const button of $('series').children){
-  if(button.tagName==='BUTTON')button.classList.toggle('sel',t>=+button.dataset.start&&t<=+button.dataset.end)
- }
- draw();
-}
-function jump(t){time=clamp(Math.round(Number(t)||0),0,n-1);resident(time)}
-function pause(){playing=false;cancelAnimationFrame(tickId);$('play').textContent='▶ 播放'}
-function seek(t,keep=false){pause();if(!keep&&$('loop').checked&&(t<range()[0]||t>range()[1]))$('loop').checked=false;jump(t)}
-function range(){return $('loop').checked&&selected?[selected.lo,selected.hi]:[0,n-1]}
-function restart(){origin=performance.now();offset=time}
-function tick(now){
- if(!playing)return;
- const [lo,hi]=range(),count=hi-lo+1;
- let t=offset+Math.floor(Math.max(0,now-origin)*fps*speed/1000);
- if(t>hi){
-  if(!$('loop').checked){jump(hi);pause();return}
-  t=lo+((t-lo)%count)
- }
- if(t!==time)jump(t);
- tickId=requestAnimationFrame(tick);
-}
-function play(){
- if(playing){pause();return}
- const [a,b]=range();
- if(time>=b||time<a)jump(a);
- playing=true;$('play').textContent='Ⅱ 暂停';restart();resident(time);
- tickId=requestAnimationFrame(tick)
-}
-function toggleRed(){red=!red;$('red').setAttribute('aria-pressed',String(red));$('red').classList.toggle('active',red);paint(shown)}
-function setZoom(z,x=0,y=0){
- const prev=scale;scale=clamp(z,1,4);
- dx=x-(x-dx)*scale/prev;dy=y-(y-dy)*scale/prev;
- dx=clamp(dx,-mid*(scale-1)/2,mid*(scale-1)/2);
- dy=clamp(dy,-Ht*(scale-1)/2,Ht*(scale-1)/2);
- $('zoom').textContent=scale.toFixed(1).replace(/\.0$/,'')+'×';
- player.classList.toggle('zoomed',scale>1);paint(shown)
-}
-player.onwheel=e=>{
- e.preventDefault();const rect=player.getBoundingClientRect();
- const x=(e.clientX-rect.left)*W/rect.width%mid-mid/2,y=(e.clientY-rect.top)*Ht/rect.height-Ht/2;
- setZoom(scale*Math.exp(-e.deltaY*.0017),x,y)
-};
-player.onpointerdown=e=>{if(scale>1){drag=[e.clientX,e.clientY,dx,dy];player.setPointerCapture(e.pointerId);player.classList.add('drag')}};
-player.onpointermove=e=>{
- if(!drag)return;
- const s=W/player.clientWidth;dx=drag[2]+(e.clientX-drag[0])*s;dy=drag[3]+(e.clientY-drag[1])*s;
- setZoom(scale)
-};
-player.onpointerup=player.onpointercancel=()=>{drag=null;player.classList.remove('drag')};
-player.ondblclick=()=>setZoom(1);
-$('zoom').onclick=()=>setZoom(scale>=3?1:scale+1);
-$('expand').onclick=async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await $('desk').requestFullscreen()};
-$('red').onclick=toggleRed;
-$('rate').onchange=()=>{speed=+$('rate').value;restart()};
-$('start').onclick=()=>{pause();$('loop').checked=false;jump(0);play()};
-$('prev').onclick=()=>seek(time-1);$('next').onclick=()=>seek(time+1);
-$('scrub').oninput=e=>seek(+e.target.value);$('seek').onchange=e=>seek(+e.target.value);
-$('play').onclick=play;
-$('loop').onchange=()=>{if($('loop').checked&&selected)seek(selected.lo,true);restart()};
-document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()});
-document.addEventListener('keydown',e=>{
- if(e.ctrlKey||e.metaKey||e.altKey||['TEXTAREA','SELECT'].includes(e.target.tagName)||(e.target.tagName==='INPUT'&&e.target.type!=='range'))return;
- if(e.code==='Space'){if(!e.repeat)play()}
- else if(e.key==='ArrowRight'||e.key==='ArrowLeft')seek(time+(e.key==='ArrowRight'?1:-1)*(e.shiftKey?10:1));
- else if(e.code==='KeyH')toggleRed();
- else if(e.key==='Home')seek(0);
- else if(e.key==='End')seek(n-1);
- else return;
- e.preventDefault()
-});
-function selectRange(first,last,peak){
- const pad=Math.max(1,Math.round(fps*.5));
- selected={lo:Math.max(0,first-pad),hi:Math.min(n-1,last+pad)};
- $('range').textContent=frame(selected.lo)+' – '+frame(selected.hi);
- seek(peak,true)
-}
-function fromTable(row){
- if(row.first==null&&row.last==null){
-  selectRange(row.frame,row.frame,row.frame)
- }else selectRange(row.first,row.last,row.frame);
- $('desk').scrollIntoView({block:'start',behavior:'smooth'})
-}
-function eventAt(e){
- const old={name:e.name,t:e.frame,first:e.first,last:e.last,a:e.before_area,b:e.after_area};
- return {...old,score:e.priority,note:e.after==='危险距离'?fix(e.after_gap,2)+' mm':null}
-}
-function refreshSeries(first=false){
- const type=$('category').value;
- series=[];
- if(type==='wrists'||type==='pair'||type==='palms'){
-  const candidates=[];
-  for(let t=c.motion_start;t<n;t++){
-   const [l,r,p,m]=d.screen_delta[t];
-   const score=type==='palms'?m:type==='pair'?p:Math.max(l??0,r??0);
-   if(score>0)candidates.push({first:t,last:t,t,score,
-       name:type==='palms'?'双手相对位置':type==='pair'?'双腕相对位置':l>=r?'左腕投影':'右腕投影',
-       note:fix(score,1)+' '+c.projection_unit});
-  }
-  for(const event of candidates.sort((a,b)=>b.score-a.score)){
-   if(series.every(v=>Math.abs(event.t-v.t)>fps*.4))series.push(event);
-   if(series.length>=12)break;
-  }
- }else if(['mm','angle','accel'].includes(type)){
-  for(const p of d.peaks.filter(p=>p.metric===type)){
-   const key=type==='mm'?p.joint:type==='angle'?p.control:p.accel_joint;
-   const part=(c.controls[key]||{}).name||key;
-   series.push({first:p.frame,last:p.frame,t:p.frame,name:part,score:p[type],note:fix(p[type],1)+(type==='angle'?'°':type==='mm'?' mm':' mm/f²')});
-  }
- }else if(['left','far','danger','regress'].includes(type)){
-  for(const item of d.intervals){
-   if(item.last<c.motion_start||!rank(item))continue;
-   const remains=['residual','untried','blocked'].includes(item.state);
-   if(type==='left'&&item.after==='穿模'||type==='far'&&remains&&item.distance>2||
-      type==='danger'&&item.after==='危险距离'||type==='regress'&&['new','worse'].includes(item.result))series.push(eventAt(item))
-  }
- }else{
-  let active=null;
-  for(let t=c.motion_start;t<n;t++){
-   const rows=relevant[t].filter(e=>type==='inside'?e.before_kind==='contained'||e.after_kind==='contained':
-     type==='before'?e.before==='穿模':e.before_area>=+type);
-   if(!rows.length){active=null;continue}
-   const row=rows.reduce((a,b)=>a.before_area>=b.before_area?a:b);
-   if(!active){active={first:t,score:-1};series.push(active)}
-   active.last=t;
-   if(row.before_area>active.score)Object.assign(active,{score:row.before_area,t,name:row.name,a:row.before_area,b:row.after_area})
-  }
- }
- series.sort((a,b)=>chronological?a.first-b.first:b.score-a.score||a.first-b.first);
- const container=$('series');container.replaceChildren();container.scrollTop=0;
- $('qty').textContent=series.length+' 个区间';
- for(const item of series){
-  const button=document.createElement('button'),heading=document.createElement('span'),value=document.createElement('output'),sub=document.createElement('small');
-  button.dataset.start=item.first;button.dataset.end=item.last;
-  heading.textContent=item.name;
-  sub.textContent=frame(item.t)+(item.last!==item.first?'   '+item.first+'–'+item.last:'');
-  heading.append(sub);
-  if(item.note)value.textContent=item.note;
-  else{value.innerHTML='<span class="orig">'+area(item.a)+'</span> → <span class="fit">'+area(item.b)+'</span><small>cm²</small>'}
-  button.append(heading,value);
-  button.onclick=()=>selectRange(item.first,item.last,item.t);
-  container.append(button);
- }
- if(!series.length){
-  const placeholder=document.createElement('p');placeholder.textContent='该筛选下没有命中记录。';container.append(placeholder)
- }
- if(first&&series.length)selectRange(series[0].first,series[0].last,series[0].t);
- else if(first){selected=null;$('range').textContent='全段';$('loop').checked=false;seek(c.motion_start)}
-}
-$('category').onchange=()=>refreshSeries(true);
-$('order').onclick=()=>{chronological=!chronological;$('order').textContent=chronological?'按大小排':'按时间排';refreshSeries(false);present(time)};
-const plot=$('plot'),chart=document.createElement('canvas');
-const peak=d.plot.reduce((v,ab)=>Math.max(v,ab[0],ab[1]),1);
-function prepareChart(){
- const resolution=Math.min(2,devicePixelRatio||1),w=Math.round(plot.clientWidth*resolution),h=Math.round(plot.clientHeight*resolution);
- if(!w||!h)return;
- chart.width=plot.width=w;chart.height=plot.height=h;
- const ctx=chart.getContext('2d');const unit=w/Math.max(n-1,1);
- ctx.fillStyle='#233344';ctx.fillRect(0,0,c.motion_start*unit,h);
- ctx.fillStyle='#869ab2';ctx.font=(11*resolution)+'px Consolas,monospace';
- const stride=Math.max(1,Math.round(n/Math.max(2,w/(110*resolution))));
- for(let t=0;t<n;t+=stride){const x=t*unit;ctx.fillStyle='#36404f';ctx.fillRect(x,0,1,h-16*resolution);
-  ctx.fillStyle='#99aabc';if(w-x>34*resolution)ctx.fillText(t,x+2,h-3*resolution)}
- for(const j of [0,1]){
-  ctx.strokeStyle=j?'#72e5bf':'#fb918e';ctx.lineWidth=1.4*resolution;ctx.beginPath();
-  d.plot.forEach((ab,t)=>ctx.lineTo(t*unit,(h-21*resolution)*(1-Math.sqrt(ab[j]/peak))+4*resolution));ctx.stroke()
- }
- draw()
-}
-function draw(){
- if(!plot.width||!chart.width)return;
- const context=plot.getContext('2d'),w=plot.width,h=plot.height,unit=w/Math.max(1,n-1);
- context.clearRect(0,0,w,h);context.drawImage(chart,0,0);
- if(selected&&$('loop').checked){context.fillStyle='#96f2c31f';context.fillRect(selected.lo*unit,0,(selected.hi-selected.lo)*unit,h)}
- const shownFrame=shown>=0?shown:time;
- context.fillStyle='#fff';context.fillRect(Math.min(w-2,shownFrame*unit),0,2,h);
- if(hover!=null){context.fillStyle='#bcccdd';context.fillRect(hover*unit,0,1,h)}
- const t=hover==null?shownFrame:hover;
- $('track').textContent=frame(t)+'　'+d.plot[t].map(area).join(' → ')+' cm²'
-}
-const chartTime=e=>clamp(Math.round((e.clientX-plot.getBoundingClientRect().left)/plot.clientWidth*(n-1)),0,n-1);
-plot.onpointermove=e=>{hover=chartTime(e);if(e.buttons===1)seek(hover);else draw()};
-plot.onpointerdown=e=>{plot.setPointerCapture(e.pointerId);seek(chartTime(e))};
-plot.onpointerleave=()=>{hover=null;draw()};
-window.addEventListener('resize',prepareChart);
-new ResizeObserver(prepareChart).observe(plot);
-function clickRows(id,items){
- const table=$(id);
- Array.from(table.children).forEach((tr,i)=>{tr.className='pick';tr.tabIndex=0;tr.title='跳至对应帧';
- tr.onclick=()=>fromTable(items[i]);tr.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();tr.click()}}})
-}
-const grid=(id,rows)=>{const table=$(id);table.replaceChildren();for(const cells of rows){const tr=document.createElement('tr');for(const cell of cells){const td=document.createElement('td');td.textContent=Array.isArray(cell)?cell[0]:cell;if(Array.isArray(cell))td.className=cell[1];tr.append(td)}table.append(tr)}};
-const modes={mm:'关节位移',angle:'骨骼转角',accel:'位移二阶差分'};
-const tabs={remaining:'尚有风险',regress:'新增或加重',resolved:'已达标',watch:'观察区',local:'关节与内部',all:'全部'};
-let view='remaining';
-const options=(id,values,init,set)=>{for(const key in values){const b=document.createElement('button');b.textContent=values[key];b.dataset.id=key;b.onclick=()=>{for(const item of $(id).children)item.classList.toggle('on',item===b);set(key)};$(id).append(b);if(key===init)b.click()}};
-const settled=['residual','blocked','untried'];
-function show(){
- const needle=$('q').value.trim().toLowerCase(),f=$('frame').value,grade=$('grade').value,tier=$('far').value;
- const rows=(f===''?d.intervals:(d.rows[Number(f)]||[])).filter(e=>{
- if(!((e.name+e.pair.join(' ')).toLowerCase().includes(needle)) || (grade&&e.after!==grade))return false;
- if(tier==='far'&&e.distance<=2||tier==='two'&&e.distance!==2||tier==='one'&&e.distance>1)return false;
- if(view==='all')return true;if(view==='remaining')return settled.includes(e.state);
- if(view==='regress')return ['new','worse'].includes(e.result);
- if(view==='local')return ['local','reference'].includes(e.state);return view===e.state});
- $('hits').textContent=rows.length+(f===''?' 段':' 组');
- $('frameinfo').hidden=f==='';
- if(f!=='')$('frameinfo').textContent='F'+f+'　'+fix(+f/c.fps,3)+' 秒　'+(d.vectors[f]||'');
- grid('list',rows.map(e=>[e.first==null?frame(e.frame):frame(e.first)+'–'+e.last,e.name,e.distance,d.kinds[e.kind],d.groups[e.state],[d.outcome[e.result],e.result==='resolved'?'ok':['new','worse'].includes(e.result)?'bad':''],frame(e.frame),[e.before+' → '+e.after,e.after==='穿模'?'bad':e.after==='危险距离'?'near':''],fix(e.before_area)+' → '+fix(e.after_area),fix(e.after_gap,3),e.tried.join(' · ')||'—']));clickRows('list',rows);
-}
-options('tabs',tabs,view,k=>{view=k;show()});
-options('mode',modes,'mm',k=>{const hits=d.peaks.filter(e=>e.metric===k);grid('motion',hits.map(e=>[frame(e.frame),e.joint,fix(e.mm),c.controls[e.control].name,fix(e.angle),fix(e.velocity),fix(e.accel)]));clickRows('motion',hits)});
-grid('rounds',H.map(h=>[[h.step===c.best?'✓ '+h.step:''+h.step,h.step===c.best?'ok':''],h.cross.frames,h.danger.frames,h.far_cross.frames,h.new_cross.pairs,fix(h.largest_cm2),fix(h.capture_seconds),fix(h.scan_seconds),fix(h.solve_seconds??(h.elapsed-h.scan_seconds))]));
-for(const key of ['frame','q','grade','far'])$(key).oninput=show;
-$('clear').onclick=()=>{for(const k of ['frame','q','grade'])$(k).value='';$('far').value='all';show();draw()};
-
-if(!relevant.some((r,t)=>t>=c.motion_start&&r.some(e=>e.before_area>=50)))$('category').value='before';
-prepareChart();refreshSeries(true);
-function seekFragment(){
- const m=location.hash.match(/^#F(\d+)$/i);
- if(m)selectRange(clamp(+m[1],0,n-1),clamp(+m[1],0,n-1),+m[1]);
-}
-addEventListener('hashchange',seekFragment);
-seekFragment();
-</script></html>
+<meta name="color-scheme" content="light dark">
+<title>N-MMDAutoAntiClipping</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+        <rect width="28" height="28" rx="7" fill="currentColor"/>
+        <path d="M7 20V8h2.5L19 20h2V8M15 8l2.5 3M10.5 17l2.5 3" fill="none" stroke="var(--paper)" stroke-width="2" stroke-linejoin="round"/>
+      </svg>
+      N-MMDAutoAntiClipping
+    </div>
+    <nav aria-label="报告视图">
+      <button data-tab="watch" aria-current="page">动作回放</button>
+      <button data-tab="contacts">碰撞明细</button>
+      <button data-tab="motion">动作偏移</button>
+      <button data-tab="run">运行记录</button>
+    </nav>
+    <div class="actions">
+      <button class="icon" data-icon="keyboard" data-help="keys" title="快捷键"></button>
+      <button class="icon" id="theme" data-icon="moon" title="切换深色模式"></button>
+      <button class="ghost" id="exportVideo" data-icon="video" aria-haspopup="dialog" title="导出对比视频">导出视频</button>
+      <button class="solid" id="files" data-icon="download" aria-haspopup="dialog">下载</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <div class="titlebar">
+    <div class="heading"><h1 id="action"></h1><button data-help="about" title="报告说明"></button></div>
+    <div id="summary">
+      <span id="scoreLabel">穿模帧</span>
+      <span class="num muted" id="scoreOld"></span><i data-icon="arrow" id="scoreArrow"></i>
+      <strong class="num" id="scoreNow"></strong>
+      <span class="badge" id="change"></span>
+      <button data-help="counts" title="穿模帧如何统计"></button>
+    </div>
+  </div>
+  <section id="page-watch" aria-label="动作回放">
+    <div id="desk">
+      <div id="player" class="card">
+        <div class="stage">
+          <div id="screen">
+            <canvas id="video" width="1536" height="960" aria-label="左右同步回放"></canvas>
+            <div id="busy" role="status"><span class="spin"></span>载入回放</div>
+            <div id="labels">
+              <div><span id="nameA">原动作</span><output id="traceA"></output></div>
+              <div><span id="nameB">修复版</span><output id="traceB"></output></div>
+            </div>
+          </div>
+        </div>
+        <div class="controls">
+          <div class="playerBar">
+            <div class="transport">
+              <button class="icon" id="start" data-icon="start" title="从头播放"></button>
+              <button class="icon" id="prev" data-icon="prev" title="上一帧"></button>
+              <button class="icon solid" id="play" data-icon="play" title="播放"></button>
+              <button class="icon" id="next" data-icon="next" title="下一帧"></button>
+              <button class="icon" id="loop" data-icon="loop" aria-pressed="false" title="循环当前片段"></button>
+            </div>
+            <label id="stepper">F<input id="seek" type="number" min="0" step="1" value="0" aria-label="跳到帧"></label>
+            <time class="num" id="clock"></time>
+            <div class="playerActions">
+              <button id="red" class="ghost" aria-pressed="true" title="切换红色透视 (H)"><span class="swatch"></span>红色透视</button>
+              <select id="rate" aria-label="播放速度" title="播放速度">
+                <option value=".25">0.25×</option><option value=".5">0.5×</option>
+                <option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+              </select>
+              <button class="icon" id="zoom" data-icon="zoom" title="同步放大"></button>
+              <button class="icon" id="expand" data-icon="expand" title="全屏"></button>
+            </div>
+          </div>
+          <div id="timeline">
+            <canvas id="plot" aria-hidden="true"></canvas>
+            <input id="scrub" type="range" min="0" value="0" step="1" aria-label="回放进度">
+            <output id="tip" hidden></output>
+          </div>
+          <div class="legend">
+            <span class="num" id="from">00:00</span>
+            <span class="key"><i></i>原动作</span><span class="key" id="legendB"><i></i>修复版</span>
+            <span class="legendHelp">最大穿模面积<button data-help="plot" title="了解面积曲线"></button></span>
+            <span class="num" id="until"></span>
+          </div>
+        </div>
+      </div>
+      <aside>
+        <div class="card queue">
+          <div class="cardHeading">
+            <h2>复核片段</h2><span class="count num" id="qty"></span><button data-help="queue" title="如何复核片段"></button>
+            <button class="icon push" id="order" data-icon="sort" title="切换为按时间排序"></button>
+          </div>
+          <div class="picker">
+            <select id="category" aria-label="复核片段筛选">
+              <optgroup label="修复结果">
+                <option value="left">仍有穿模</option><option value="fresh">新增穿模</option>
+                <option value="regress">新增或加重</option><option value="resolved">已消除风险</option>
+                <option value="far">远端部位仍相交</option><option value="danger">危险近距</option>
+              </optgroup>
+              <optgroup label="原动作">
+                <option value="before">全部穿模</option><option value="25">穿模面积至少 25 cm²</option>
+                <option value="50">穿模面积至少 50 cm²</option><option value="100">穿模面积至少 100 cm²</option>
+                <option value="inside">完全没入</option>
+              </optgroup>
+              <optgroup label="动作偏移">
+                <option value="mm">关节位移</option><option value="angle">骨骼转角</option>
+                <option value="accel">位移急变</option><option value="wrists">手腕投影偏移</option>
+                <option value="pair">双腕相对变化</option><option value="palms">双手相对变化</option>
+              </optgroup>
+            </select>
+          </div>
+          <div id="series" tabindex="0" aria-label="片段列表"></div>
+        </div>
+        <section class="card live">
+          <div class="cardHeading">
+            <h2 id="now">当前帧</h2><span class="count num" id="liveCount"></span><button data-help="live" title="当前帧数据说明"></button>
+            <button class="link push" id="frameDetails" data-icon="out">查看明细</button>
+          </div>
+          <div id="live"></div>
+          <button id="pose" class="subtle" data-icon="move">手腕与投影偏移</button>
+        </section>
+      </aside>
+    </div>
+  </section>
+  <section id="page-contacts" hidden aria-label="碰撞明细">
+    <div class="card contactCard">
+      <div class="cardHeading">
+        <h2>碰撞明细</h2><button data-help="contacts" title="如何阅读明细"></button>
+        <select id="round" aria-label="复查轮次"></select>
+        <label class="check"><input id="pendingOnly" type="checkbox" checked>只看待复核</label>
+        <button id="reset" class="ghost push" data-icon="reset">重置</button>
+      </div>
+      <div class="fields">
+        <label class="search"><i data-icon="search"></i><input type="search" id="q" placeholder="搜索部位或骨骼代码" aria-label="搜索部位或代码"></label>
+        <select id="scope" aria-label="记录类型">
+          <option value="all">全部类型</option><option value="regress">新增或加重</option>
+          <option value="resolved">已达标</option><option value="watch">观察区</option>
+          <option value="local">局部接触</option><option value="reference">F0 参考帧</option>
+          <option value="static">重复近距</option>
+        </select>
+        <select id="grade" aria-label="结果等级"><option value="">全部等级</option><option>穿模</option><option value="危险距离">危险近距</option><option>观察</option><option>无命中</option></select>
+        <select id="far" aria-label="图距"><option value="all">全部图距</option><option value="far">图距大于 2</option><option value="two">图距等于 2</option><option value="one">图距不超过 1</option></select>
+        <input id="frame" type="number" min="0" placeholder="帧号" aria-label="精确帧号">
+      </div>
+      <div class="scroll" id="contactScroll"><table id="contactTable">
+        <colgroup>
+          <col style="width:14%"><col style="width:16%"><col style="width:10%"><col style="width:6%">
+          <col style="width:13%"><col style="width:8%"><col style="width:8%"><col style="width:10.5%">
+          <col style="width:10.5%"><col style="width:4%">
+        </colgroup>
+        <thead><tr><th>区间</th><th>部位</th><th>分类</th><th>图距</th><th id="stateHead">处理</th><th id="changeHead">变化</th><th>代表帧</th><th id="beforeHead">原动作</th><th id="afterHead">最终版</th><th aria-label="定位回放"></th></tr></thead>
+        <tbody id="list"></tbody>
+      </table></div>
+      <div class="pager"><span id="hits" aria-live="polite"></span><button class="icon" id="prevPage" data-icon="back" title="上一页"></button><span id="pageNo"></span><button class="icon" id="nextPage" data-icon="forward" title="下一页"></button></div>
+    </div>
+  </section>
+  <section id="page-motion" hidden aria-label="动作偏移">
+    <div class="card motionCard">
+      <div class="cardHeading"><h2>动作偏移</h2><span class="count num" id="motionCount" aria-live="polite"></span><button data-help="motion" title="哪些改动值得复核"></button>
+        <button class="link push" id="handInfo" data-icon="hand">手指与手腕</button>
+      </div>
+      <div class="fields" id="motionFilters" role="group" aria-label="动作偏移筛选">
+        <div class="threshold">
+          <label class="check"><input type="checkbox" id="useMove" checked>位移 ≥</label>
+          <label class="quantity"><input id="minMove" type="number" value="5" step="any" min="0" required inputmode="decimal" aria-label="最小位移（厘米）">cm</label>
+        </div>
+        <span class="muted" id="motionOr">或</span>
+        <div class="threshold">
+          <label class="check"><input type="checkbox" id="useTurn" checked>转角 ≥</label>
+          <label class="quantity"><input id="minTurn" type="number" value="30" step="any" min="0" required inputmode="decimal" aria-label="最小转角（度）">°</label>
+        </div>
+        <label class="check" id="mergeLabel"><input type="checkbox" id="mergeMotion" checked>合并连续帧</label>
+        <button class="ghost push" id="motionReset" data-icon="reset">重置</button>
+      </div>
+      <div class="tabs" id="modes"></div>
+      <div class="scroll" id="motionScroll"><table id="motionTable">
+        <thead id="motionHead"></thead><tbody id="motionBody"></tbody>
+      </table></div>
+      <div class="pager"><span id="motionHits"></span><button class="icon" id="motionPrev" data-icon="back" title="上一页"></button><span id="motionPageNo"></span><button class="icon" id="motionNext" data-icon="forward" title="下一页"></button></div>
+    </div>
+  </section>
+  <section id="page-run" hidden aria-label="运行记录">
+    <div class="card">
+      <div class="cardHeading"><h2>各轮结果</h2><button data-help="rounds" title="轮次和用时说明"></button>
+        <span id="elapsed" class="push secondary"></span>
+      </div>
+      <div class="scroll"><table>
+        <thead><tr><th>轮次</th><th>穿模帧</th><th>危险近距帧</th><th>远端穿模帧</th><th>新增穿模帧</th><th>最大面积</th><th>采样</th><th>复查</th><th>下轮求解与读写</th></tr></thead>
+        <tbody id="rounds"></tbody>
+      </table></div>
+    </div>
+    <div class="cards">
+      <section class="card"><div class="cardHeading"><h2>运行参数</h2><button data-help="options" title="参数作用"></button></div><dl id="config"></dl></section>
+      <section class="card"><div class="cardHeading"><h2>接触变化</h2><button data-help="flow" title="接触如何计数"></button></div><dl id="flow"></dl></section>
+      <section class="card"><div class="cardHeading"><h2>动作与回放</h2><button data-help="playback" title="回放与动作库"></button></div><dl id="output"></dl></section>
+    </div>
+  </section>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <div class="cardHeading"><h2 id="dialogTitle"></h2><button class="icon push" id="close" data-icon="close" title="关闭" autofocus></button></div>
+  <div id="content"></div>
+</dialog>
+<noscript>请在允许 JavaScript 的浏览器中打开此报告。</noscript>
+<script id="media" type="application/json">__FRAMES__</script>
+<script id="data" type="application/json">__DATA__</script>
+<script>__SCRIPT__</script>
+</body>
+</html>

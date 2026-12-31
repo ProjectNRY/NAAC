@@ -106,16 +106,40 @@ def bone_map(rig):
     return roles, keys
 
 
-def find_rig(context):
-    ob = context.view_layer.objects.active
-    rig = ob if ob and ob.type == 'ARMATURE' else (ob.find_armature() if ob else None)
-    if rig and {"Hip", "Torso"} <= set(bone_map(rig)[0].values()):
-        return rig
-    choices = [r for r in context.scene.objects if r.type == 'ARMATURE'
-               and {"Hip", "Torso"} <= set(bone_map(r)[0].values())]
-    if len(choices) != 1:
-        raise ValueError("请选中有 MMD 下半身、上半身骨骼的角色骨架")
-    return choices[0]
+def character_rig(scene, obj):
+    """Stop as soon as the two required deform roles are known."""
+    if not obj or obj.type!='ARMATURE' or not obj.pose or scene.objects.get(obj.name)!=obj:
+        return False
+    missing={'Hip','Torso'}
+    for pb in obj.pose.bones:
+        if not pb.bone.use_deform:
+            continue
+        for name in _names(pb,'mmd_bone'):
+            role=region(name)
+            if role:
+                missing.discard(role)
+                break
+        if not missing:
+            return True
+    return False
+
+
+def rig_choices(scene):
+    return [obj for obj in scene.objects if obj.type=='ARMATURE' and character_rig(scene,obj)]
+
+
+def find_rig(context,choices=None):
+    scene=context.scene
+    if choices is None:
+        choices=rig_choices(scene)
+    if len(choices)==1:
+        return choices[0]
+    if not choices:
+        raise ValueError("未找到 MMD 角色骨架")
+    selected=getattr(scene,'character_collision_target',None)
+    if selected not in choices:
+        raise ValueError("多个角色，请在面板选择骨架")
+    return selected
 
 
 def skin_label(name):

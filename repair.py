@@ -183,7 +183,8 @@ class Session:
     def begin_review(self):
         from .archive import archive_actions
         self.guard()
-        self.info.update(best=self.best_index,preview=self.best.name if self.best else None,
+        self.info.update(best=self.best_index,selection='last_completed',preview=self.best.name if self.best else None,
+                         fold_static=True,
                          preview_hash=fingerprint(self.best,self.slot) if self.best else None,
                          source_restored=self.rig.animation_data.action==self.orig,
                          wall_seconds=time.perf_counter()-self.started)
@@ -283,11 +284,12 @@ class Session:
                 return None
             stats=load(self.work/str(self.step)/'Metrics.json')
             if self.preview:
-                if stats['best']==self.step:
-                    self.drop(self.best)
-                    self.best,self.best_index=self.preview,self.step
-                else:
-                    self.drop(self.preview)
+                if stats['step']!=self.step or stats['samples']!=self.end+1:
+                    raise RuntimeError('本轮全段复查未完成')
+                if fingerprint(self.preview,self.slot)!=self.candidate_hash:
+                    raise RuntimeError('复查时副本被编辑，已停止')
+                self.drop(self.best)
+                self.best,self.best_index=self.preview,self.step
                 self.preview=None
             self.guard()
             if not stats['next']:
@@ -318,6 +320,23 @@ class Session:
             self.finish(traceback.format_exc())
             return None
 
+    def show_result(self):
+        """Switch only after publishing and only if the user still has our source."""
+        if self.best is None:
+            return
+        self.guard()
+        if fingerprint(self.best,self.slot)!=self.info['preview_hash']:
+            raise RuntimeError('修复版已被编辑，请手动切换动作')
+        if not self.orig.library:
+            self.orig.use_fake_user=True
+        try:
+            bind(self.rig,self.best,self.slot)
+            self.scene.frame_set(self.frame[0],subframe=self.frame[1])
+        except Exception:
+            bind(self.rig,self.orig,self.slot)
+            self.scene.frame_set(self.frame[0],subframe=self.frame[1])
+            raise
+
     def finish(self,error=''):
         global current,last
         try:
@@ -328,13 +347,23 @@ class Session:
                 self.drop(self.preview)
             if self.best is not None:
                 self.best.use_fake_user=True
+            notice=''
+            if not error and not self.cancel and self.best is not None:
+                try:
+                    self.show_result()
+                except Exception as exc:
+                    notice=str(exc)
             self.update('已取消' if self.cancel else ('中止' if error else '完成'))
-            self.state.update(error=error,original=self.orig.name,
+            self.state.update(error=error,notice=notice,original=self.orig.name,
+                              rig=self.rig.name,project=self.project,slot=self.slot,
+                              scan_only=not self.info['iterations'],
+                              showing_preview=self.best is not None and self.rig.animation_data.action==self.best,
                               preview=self.best.name if self.best else None,
                               source_restored=self.rig.animation_data.action==self.orig,
                               unchanged=fingerprint(self.orig,self.slot)==self.hash)
             if not error:
                 self.state['summary']=load(self.work/str(self.best_index)/'Metrics.json')
+                self.state['before']=load(self.work/'0'/'Metrics.json')
                 self.release_samples()
             save(self.work/'Status.json',self.state)
             if error: print('[Character Collision]',error)

@@ -117,7 +117,7 @@ def finger_envelope(mask,fps):
     return out
 
 
-def records(pm,t,h,patches,*,clearance_normals=False):
+def records(pm,t,h,patches,*,clearance_normals=False,reference=None):
     """Reduce to one actionable worst contact per frame/pair, preserving raw counts."""
     group=defaultdict(list)
     for e in patches:
@@ -165,6 +165,9 @@ def records(pm,t,h,patches,*,clearance_normals=False):
                   area=float(area),depth=float(depth),share=share,crossings=ncut,
                   grade=grade,gap=gap,policy=policy(kind,t,area,share))
         item['priority']=priority(item)
+        if (t and grade=='danger' and reference is not None
+                and reference.repeats(pm.d.f[t],raw)):
+            item['static_near']=True
         # Normal of B minus normal of A approximates the shortest direction
         # for separating A from B. Use the actual contact, not a fitted hull.
         if (item['priority'] or (clearance_normals and grade=='watch' and item['policy']=='strict')) and kind!='contained':
@@ -193,3 +196,10 @@ def changed(before,after):
     delta=(after['area']-before['area'] if b==3 else before['gap']-after['gap'])
     eps=.5 if b==3 else .005
     return 'worse' if delta>eps else 'reduced' if delta<-eps else 'unchanged'
+
+
+def repeat_warning(before,after):
+    """Only fold unchanged baseline warnings, never a regression or crossing."""
+    return bool(before and after and before.get('static_near') and after.get('static_near')
+                and before['grade']==after['grade']=='danger'
+                and round(after['gap'],5)>=round(before['gap'],5))

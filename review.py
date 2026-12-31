@@ -3,7 +3,7 @@ from collections import Counter,defaultdict
 from pathlib import Path
 import json
 import numpy as np
-from .anatomy import EDGES,KINDS,LABELS,changed,label,severity
+from .anatomy import EDGES,KINDS,LABELS,changed,label,severity,repeat_warning
 from .kinematics import Sample,norm,location_delta
 from .guidance import Screen
 from .motion import matrix_vector,movers,LIMITS
@@ -47,16 +47,40 @@ def _summary(before,after,requested,controls):
             else: state='untried'
             yield dict(frame=t,pair=list(key),name=label(key),state=state,result=outcome,
                        distance=event['distance'],kind=event['kind'],policy=policy,
+                       static_near=repeat_warning(a,b),
                        before=_grade(a),after=_grade(b),before_area=_area(a),after_area=_area(b),
                        before_gap=_gap(a),after_gap=_gap(b),tried=tried,center=event['center'],
                        priority=event['priority'],before_kind=a['kind'] if a else None,
                        after_kind=b['kind'] if b else None)
 
 
+def pack_round(original, measured, requested, controls):
+    """Actual per-frame contacts for a previous pass, without duplicating geometry.
+
+    Store one definition per distinct classification and numeric measurements
+    per frame. A solver request alone is never evidence that a contact exists.
+    """
+    if len(original)!=len(measured):
+        raise ValueError('轮次复查帧数不一致')
+    index={}
+    legend=[]
+    rows=[[] for _ in measured]
+    fields=('name','distance','kind','policy','state','result','before','after','static_near')
+    for e in _summary(original,measured,requested,controls):
+        key=(*e['pair'],*(e[k] for k in fields))
+        code=index.get(key)
+        if code is None:
+            code=index[key]=len(legend)
+            legend.append({k:e[k] for k in ('pair',*fields)})
+        rows[e['frame']].append([code,e['before_area'],e['after_area'],e['before_gap'],
+                                 e['after_gap'],round(e['priority'],6)])
+    return dict(legend=legend,rows=rows)
+
+
 def _intervals(rows):
     groups=defaultdict(list)
     for r in rows:
-        groups[(*r['pair'],r['state'],r['after'],r['kind'],r['result'])].append(r)
+        groups[(*r['pair'],r['state'],r['after'],r['kind'],r['result'],r.get('static_near',False))].append(r)
     result=[]
     for group in groups.values():
         table={e['frame']:e for e in group}
@@ -114,25 +138,32 @@ def _motion(base,fit,config):
     return by_frame,peaks
 
 
+def pack_motion(frames):
+    """Include every measured frame, independently of the short CSV peak list."""
+    # The four screen-space series used in the viewer are already in screen_delta.
+    return [{k:v for k,v in row.items() if k!='projection'} for row in frames]
+
+
 def _csv(out,rows,intervals,history,frames,peaks,keys):
-    fields='帧|部位|图距离|类别|策略|结果|处理状态|原等级|现等级|原面积cm²|现面积cm²|原间距mm|现间距mm|尝试轮次|甲|乙|世界Xmm|世界Ymm|世界Zmm'
+    fields='帧|部位|图距离|类别|策略|结果|处理状态|原等级|现等级|原面积cm²|现面积cm²|原间距mm|现间距mm|尝试轮次|甲|乙|世界Xmm|世界Ymm|世界Zmm|F0重复近距'
     def columns(e):
         return [e['frame'],e['name'],e['distance'],KINDS[e['kind']],POLICY[e['policy']],
                 OUTCOME[e['result']],GROUP[e['state']],e['before'],e['after'],
                 e['before_area'],e['after_area'],e['before_gap'],e['after_gap'],
-                ' '.join(map(str,e['tried'])),*e['pair'],*[round(c,3) for c in e['center']]]
+                ' '.join(map(str,e['tried'])),*e['pair'],*[round(c,3) for c in e['center']],
+                int(e.get('static_near',False))]
     write_csv(out/'Contacts.csv',fields,(columns(e) for e in rows))
     header='开始帧|结束帧|帧数|原区间最大cm²|现区间最大cm²|'+fields
     def event(e):
         return [e['first'],e['last'],e['count'],e['old_max'],e['new_max'],*columns(e)]
     write_csv(out/'Intervals.csv',header,(event(e) for e in intervals))
     write_csv(out/'Regressions.csv',fields,(columns(e) for e in rows if e['result'] in ('new','worse')))
-    write_csv(out/'Remaining.csv',header,(event(e) for e in intervals if e['state'] in ('residual','untried','blocked')))
-    write_csv(out/'Iterations.csv','轮次|扫描帧数|实际相交帧|危险距离帧|仅统计图距大于2的相交帧|新增相交帧对|最大单片cm²|采样秒|检测秒|求解及读写秒|最佳轮次',
+    write_csv(out/'Remaining.csv',header,(event(e) for e in intervals if _pending(e)))
+    write_csv(out/'Iterations.csv','轮次|扫描帧数|实际相交帧|危险距离帧|仅统计图距大于2的相交帧|新增相交帧对|最大单片cm²|采样秒|检测秒|求解及读写秒|已采用',
               ([s['step'],s['samples'],s['cross']['frames'],s['danger']['frames'],s['far_cross']['frames'],
                 s['new_cross']['pairs'],round(s['largest_cm2'],4),round(s['capture_seconds'],3),
                 round(s['scan_seconds'],3),round(s.get('solve_seconds',s['elapsed']-s['scan_seconds']),3),
-                s['best']] for s in history))
+                int(s['step']==history[-1]['step'])] for s in history))
     write_csv(out/'Keys.csv','控制骨|通道|关键帧|上一个原帧|下一个原帧|处理',
               ([k,i,t,lo,hi,'补帧' if kind=='insert' else '原关键帧'] for k,i,t,lo,hi,kind in keys))
     def motion(r):
@@ -141,18 +172,23 @@ def _csv(out,rows,intervals,history,frames,peaks,keys):
     write_csv(out/'Motion.csv',header,(motion(r) for r in frames))
     write_csv(out/'Review.csv','排名依据|排名|'+header,([r['metric'],r['rank'],*motion(r)] for r in peaks))
 
+def _pending(e):
+    return (not e.get('static_near') and e['after'] in ('穿模','危险距离')
+            and e['state'] in ('residual','untried','blocked'))
+
+
 def _markdown(info,history,rows,intervals,peaks):
     best=info['best']
     end=history[best]
     start=info['motion_start']
     subset=[e for e in rows if e['frame']>=start and e['policy']=='strict']
-    events=[e for e in intervals if e['state'] in ('residual','untried','blocked') and e['last']>=start]
+    events=[e for e in intervals if _pending(e) and e['last']>=start]
     summary=Counter(e['state'] for e in subset)
     flow=info['flow']
     lines=[
-      '# 人物自碰撞 · 动作复核',
+      '# N-MMDAutoAntiClipping',
       '',
-      '[查看交互报告](Review.html) · [需复核动作](Review.csv) · [未达标区间](Remaining.csv) · [新增及加重](Regressions.csv) · [所有区间](Intervals.csv) · [逐帧](Contacts.csv) · [关键帧](Keys.csv) · [机器可读](Report.json)',
+      '[查看交互报告](Review.html)',
       '',
       f"原动作 `{info['action']}`。已复查 {len(history)-1} 轮，保留第 {best} 轮"
       + (f" `{info['preview']}`。" if info['preview'] else '，沿用原动作。'),
@@ -175,7 +211,7 @@ def _markdown(info,history,rows,intervals,peaks):
         lines+=['',f"主采样视图为 `{view}`。累计偏离惩罚 {info['fidelity']:.2f}，投影保真 {info['visual']:.2f}。"
                 '画面按原动作逐帧投影，保持双手关系的权重随手间距与手部尺度变化。回放固定为正面全身视图。',
                 '',f"[逐帧投影偏移](Projection.csv) 以 {end['screen_units']} 计。HandPair 为左右腕向量的变化量，PalmPair 为两手指骨中心连线的变化量。无指骨时取手部网格中心，镜头后方留空。"]
-    lines+=['',f"从准备到恢复原动作共 {info['wall_seconds']:.1f} 秒，含后台启动、关键帧写入和通信，不含整理报告。停止原因「{history[-1]['reason']}」。",
+    lines+=['',f"检测与修复用时 {info['wall_seconds']:.1f} 秒，含后台启动、关键帧写入和通信，不含整理报告。停止原因「{history[-1]['reason']}」。",
             '',f"重点接触按帧和部位组合计数。已达标 {summary['resolved']}，尝试后仍有风险 {summary['residual']}，无可用控制骨 {summary['blocked']}，尚未尝试 {summary['untried']}。",
             '',f"原穿模中有 {flow['cross_to_danger']} 组已分离但不足 2 mm。新出现 {flow['new_danger']} 组危险近距，原有近距仍未达标 {flow['danger_to_danger']} 组。观察区 {end['watch']['pairs']} 组，不计入待修。",
             '',f"图距大于 2 的部位组合还剩 {end['far_cross']['pairs']} 组穿模、{end['far_danger']['pairs']} 组危险近距。重点相交共 {end['cross']['pairs']} 组，其中腋下 {end['axilla']['pairs']} 组。",
@@ -212,8 +248,20 @@ def _markdown(info,history,rows,intervals,peaks):
                 '可用 [肘部复核表](Elbows.csv) 定位，旋转量为求值后的相对原动作偏角。']
     if best:
         lines+=['','## 重建动作','',
-                '在同一骨架启用原动作，选择 Character → 人物自碰撞 → 从报告重建副本，打开 [Repair.npz](Repair.npz)。请将 [Action.json](Action.json) 与它放在同一目录。插件检查原曲线与手柄、骨骼映射后创建可编辑动作。']
+                '在同一骨架启用原动作，选择 N-MMDAutoAntiClipping → 工具 → 从报告重建，打开 [Repair.npz](Repair.npz)。请将 [Action.json](Action.json) 与它放在同一目录。插件检查原曲线与手柄、骨骼映射后创建可编辑动作。']
     return '\n'.join(lines)+'\n'
+
+def page_template():
+    """Keep the installed sources editable and every exported report offline."""
+    root=Path(__file__).parent
+    page=(root/'review.html').read_text(encoding='utf8')
+    for token,filename in [('__STYLE__','review.css'),('__SCRIPT__','review.js'),
+                           ('__EXPORT__','video_export.js')]:
+        if page.count(token)!=1:
+            raise ValueError('报告模板缺少 '+filename)
+        page=page.replace(token,(root/filename).read_text(encoding='utf8'))
+    return page
+
 
 def publish(folder,last,*,progress=None):
     from . import markers,playback
@@ -221,11 +269,17 @@ def publish(folder,last,*,progress=None):
     info=load(folder/'Run.json')
     history=[load(folder/str(i)/'Metrics.json') for i in range(last+1)]
     best=info['best']
+    if best!=last:
+        raise ValueError('回放动作与最后完成复查的轮次不一致')
     out=Path(info['output'])
     out.mkdir(exist_ok=True,parents=True)
     original=read_series(folder/'0')
-    final=read_series(folder/str(best))
     requested=defaultdict(list)
+    contact_rounds={}
+    if last:
+        if progress: progress('整理轮次明细',0,last+1)
+        contact_rounds[0]=pack_round(original,original,requested,info['controls'])
+        if progress: progress('整理轮次明细',1,last+1)
     changes=[]
     deferred=[]
     prev=original
@@ -236,12 +290,16 @@ def publish(folder,last,*,progress=None):
         for t,a,b in load(folder/str(i-1)/'Requested.json'):
             requested[t,a,b].append(i)
         updated=read_series(folder/str(i))
+        if i!=last:
+            contact_rounds[i]=pack_round(original,updated,requested,info['controls'])
+        if progress: progress('整理轮次明细',i+1,last+1)
         for t,a,b,change in load(folder/str(i)/'Regressions.json'):
             key=a,b
             u,v=prev[t].get(key),updated[t][key]
             changes.append([i,t,label(key),v['distance'],KINDS[v['kind']],OUTCOME[change],_grade(u),_grade(v),
                             _area(u),_area(v),_gap(u),_gap(v),a,b])
         prev=updated
+    final=prev
     write_csv(out/'IterationChanges.csv',
               '轮次|帧|部位|图距|类别|变化|上轮等级|现等级|上轮面积cm²|现面积cm²|上轮间距mm|现间距mm|甲|乙',
               changes)
@@ -315,7 +373,8 @@ def publish(folder,last,*,progress=None):
     plot=[[max((v['area']*.01 for v in frame.values() if v['policy']=='strict'),default=0.)
            for frame in pair] for pair in zip(original,final)]
     vectors={e['frame']:f"{e['joint']} 位移 {e['mm']:.1f} mm　{e['control']} 转角 {e['angle']:.1f}°" for e in frames}
-    data=dict(format='character-collision-5',config=info,history=history,graph=EDGES,
+    data=dict(format='character-collision-6',config=info,history=history,graph=EDGES,
+              contact_rounds=contact_rounds,motion_frames=pack_motion(frames),
               intervals=intervals,peaks=peaks,rows=by_frame,plot=plot,vectors=vectors,
               kinds=KINDS,outcome=OUTCOME,groups=GROUP,policies=POLICY)
     data['trace']=[[e['per_joint_mm'].get(s+'Hand') for s in 'LR'] for e in frames]
@@ -327,7 +386,7 @@ def publish(folder,last,*,progress=None):
     for which,i in [('Original',0),('Selected',best)]:
         save(out/(which+'.json'),dict(pairs=load(folder/str(i)/'Pairs.json'),
              patches=load(folder/str(i)/'Patches.json')))
-    page=Path(__file__).with_name('review.html').read_text(encoding='utf8')
+    page=page_template()
     payload=json.dumps(data,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<',r'\u003c')
     playback.render_page(folder,out/'Review.html',page,payload,base,fit,cam,progress)
     (out/'README.md').write_text(_markdown(info,history,rows,intervals,peaks),encoding='utf8')

@@ -25,6 +25,38 @@ def _core():
     return _LIB.cc_pairs
 
 
+class StaticNear:
+    """Match every close face pair in a region to the same two F0 triangles.
+
+    This is for display only. A single new pair, a smaller gap or a changed
+    tessellation keeps the entire warning visible. Never filter intersections.
+    """
+    def __init__(self, faces, hits):
+        self.gaps = {}
+        self.triangles = {}
+        for h in hits[(hits['length'] <= 0) & (hits['d'] < 2.)]:
+            key = tuple(sorted((int(h['i']), int(h['j']))))
+            self.gaps[key] = min(float(h['d']), self.gaps.get(key, 2.))
+            for index in key:
+                self.triangles[index] = tuple(sorted(faces[index]))
+
+    def repeats(self, faces, hits):
+        if not self.gaps or (hits['length'] > 0).any():
+            return False
+        close = hits[hits['d'] < 2.]
+        if not len(close):
+            return False
+        for h in close:
+            key = tuple(sorted((int(h['i']), int(h['j']))))
+            gap = self.gaps.get(key)
+            # Exported clearances use five decimal places in millimetres.
+            if gap is None or round(float(h['d']), 5) < round(gap, 5):
+                return False
+            if any(tuple(sorted(faces[i])) != self.triangles[i] for i in key):
+                return False
+        return True
+
+
 class Detector:
     """Only the topology of the neutral frame is used to identify neighbours."""
 
@@ -64,7 +96,8 @@ class Detector:
                 return hits[:n]
             size = n
 
-    def scan(self, positions, faces, frame, objects, indices, *, save_hits=None, with_hits=False):
+    def scan(self, positions, faces, frame, objects, indices, *, save_hits=None, with_hits=False,
+             reference=None):
         t = time.perf_counter()
         hits = self.contacts(positions, faces)
         elapsed = time.perf_counter() - t
@@ -85,6 +118,7 @@ class Detector:
                              grade='相交' if cross.any() else ('不足 2 mm' if near.any() else '2–5 mm'),
                              distance=float(first['d']), crossings=int(cross.sum()),
                              length=float(subset['length'].sum()), near=int(near.sum()),
+                             static_near=bool(reference and reference.repeats(faces, subset)),
                              object_a=str(objects[i]), triangle_a=int(indices[i]),
                              object_b=str(objects[j]), triangle_b=int(indices[j]),
                              midpoint=((first['a'] + first['b']) * .5).tolist()))
