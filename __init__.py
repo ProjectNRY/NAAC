@@ -2,7 +2,7 @@
 bl_info = {
     "name": "N-MMDAutoAntiClipping",
     "author": "ProjectNRY",
-    "version": (0, 7, 0),
+    "version": (0, 7, 1),
     "blender": (4, 3, 0),
     "location": "View3D > Sidebar > N-MMDAutoAntiClipping",
     "description": "MMD 动作穿模检测与修复",

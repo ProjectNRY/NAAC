@@ -199,26 +199,25 @@ def _scope_for(context, rig, scope):
     return scope
 
 
-def _selected(o, rule):
+def _selected(o, rule, faces, materials):
     m = o.data
-    tr = m.loop_triangles
     if rule is None:
         slots = [i for i, slot in enumerate(o.material_slots) if skin_material(slot.material)]
-        return np.flatnonzero(np.isin(field(tr, 'material_index'), slots))
-    keep = np.ones(len(tr), dtype=bool)
+        return np.flatnonzero(np.isin(materials, slots))
+    keep = np.ones(len(faces), dtype=bool)
     if 'slots' in rule:
         slots = rule['slots']
         if not isinstance(slots, (list, tuple)) or not slots or any(
                 type(i) != int or i < 0 or i >= len(o.material_slots) for i in slots):
             raise ValueError(f"{o.name} 的材质槽编号无效")
-        keep &= np.isin(field(tr, 'material_index'), slots)
+        keep &= np.isin(materials, slots)
     if 'group' in rule:
         group = o.vertex_groups.get(rule['group'])
         if not group:
             raise ValueError(f"{o.name} 缺少主体顶点组 {rule['group']}")
         member = np.fromiter((any(w.group == group.index and w.weight >= .5 for w in v.groups)
                               for v in m.vertices), bool, len(m.vertices))
-        keep &= member[field(tr, 'vertices', 3)].all(axis=1)
+        keep &= member[faces].all(axis=1)
     if not keep.any():
         raise ValueError(f"{o.name} 选定的主体没有完整三角面")
     return np.flatnonzero(keep)
@@ -290,10 +289,65 @@ def _mesh_roles(o, tri, used, mapping, aliases):
     return role, sources
 
 
-def _layout(ob):
-    m = ob.data
-    return (len(m.vertices), field(m.loops, 'vertex_index'), field(m.loop_triangles, 'polygon_index'),
-            field(m.loop_triangles, 'material_index'), tuple(slot.name for slot in ob.material_slots))
+def _triangle_attributes(mesh):
+    """Read the two evaluated Blender attributes only when every face is a triangle."""
+    count = len(mesh.polygons)
+    attrs = getattr(mesh, 'attributes', None)
+    if attrs is None or not count or len(mesh.loops) != 3 * count:
+        return None
+    corners = attrs.get('.corner_vert')
+    materials = attrs.get('material_index')
+    if (corners is None or corners.domain != 'CORNER' or corners.data_type != 'INT'
+            or len(corners.data) != 3 * count or materials is None
+            or materials.domain != 'FACE' or materials.data_type != 'INT'
+            or len(materials.data) != count):
+        return None
+    try:
+        return field(corners.data, 'value'), field(materials.data, 'value')
+    except (AttributeError, TypeError, RuntimeError):
+        # Fall back to Blender's triangle API if a layer cannot be read in bulk.
+        return None
+
+
+class _MeshLayout:
+    """Keep Blender's F0 triangle numbering and validate each evaluated mesh against it."""
+    def __init__(self, ob, faces):
+        mesh = ob.data
+        self.vertices = len(mesh.vertices)
+        self.slots = tuple(slot.name for slot in ob.material_slots)
+        self.corners = field(mesh.loops, 'vertex_index')
+        self.polygons = field(mesh.loop_triangles, 'polygon_index')
+        self.materials = field(mesh.loop_triangles, 'material_index')
+        # Check the actual evaluated order once per object. A material slot
+        # or triangle ID must mean the same thing in every frame of the report.
+        bulk = _triangle_attributes(mesh)
+        self.direct = (bulk is not None
+                       and np.array_equal(self.polygons, np.arange(len(mesh.polygons), dtype=np.int32))
+                       and np.array_equal(self.corners, bulk[0])
+                       and np.array_equal(faces, bulk[0].reshape(-1, 3))
+                       and np.array_equal(self.materials, bulk[1]))
+
+    def triangles(self, ob):
+        mesh = ob.data
+        error = f"{ob.name} 求值拓扑或材质发生变化，已停止采样"
+        if (len(mesh.vertices) != self.vertices or len(mesh.loops) != len(self.corners)
+                or tuple(slot.name for slot in ob.material_slots) != self.slots):
+            raise RuntimeError(error)
+        bulk = _triangle_attributes(mesh) if self.direct else None
+        if bulk is not None:
+            corners, materials = bulk
+            faces = corners.reshape(-1, 3)
+        else:
+            # A quad or n-gon can change its diagonal as the pose changes.
+            tr = mesh.loop_triangles
+            if not np.array_equal(field(tr, 'polygon_index'), self.polygons):
+                raise RuntimeError(error)
+            corners = field(mesh.loops, 'vertex_index')
+            materials = field(tr, 'material_index')
+            faces = field(tr, 'vertices', 3)
+        if not np.array_equal(corners, self.corners) or not np.array_equal(materials, self.materials):
+            raise RuntimeError(error)
+        return faces
 
 
 class BodySurface:
@@ -315,12 +369,12 @@ class BodySurface:
             if scope is None and not any(skin_material(s.material) for s in obj.material_slots):
                 continue
             o = obj.evaluated_get(graph)
-            tr = o.data.loop_triangles
-            ids = _selected(o, scope[obj.name] if scope is not None else None)
+            faces = field(o.data.loop_triangles, 'vertices', 3)
+            layout = _MeshLayout(o, faces)
+            ids = _selected(o, scope[obj.name] if scope is not None else None, faces, layout.materials)
             if not len(ids):
                 continue
-            face = field(tr, 'vertices', 3)[ids]
-            used, remap = np.unique(face, return_inverse=True)
+            used, remap = np.unique(faces[ids], return_inverse=True)
             tri = remap.reshape(-1, 3)
             pos = world_mm(o, used, self.scale)
             regions, sources = _mesh_roles(o, tri, used, mapping, aliases)
@@ -339,30 +393,34 @@ class BodySurface:
                     size = float(area[mask & (regions == role)].sum())
                     if size > best.get(role, (0, None))[0]:
                         best[role] = size, token
-            components.append((obj, ids, cc, regions, sources, exact))
-
+            components.append((obj, layout, ids, cc, regions, sources, exact, (used, tri, pos)))
 
         token_set = {token for _, token in best.values()}
         offset = 0
         objects, ids_all, regions_all, mats = [], [], [], []
-        for obj, ids, cc, regions, src, exact in components:
+        positions, triangles = [], []
+        for obj, layout, ids, cc, regions, src, exact, sample in components:
             pick = (np.isin(cc, [i for name, i in token_set if name == obj.name]) if not exact
                     else np.ones(len(ids), dtype=bool))
             if not pick.any():
                 continue
-            o = obj.evaluated_get(graph)
             ids = ids[pick]
             role = regions[pick]
             if (role == '').any():
                 raise ValueError(f"{obj.name} 主体含未识别的变形骨，需核对骨骼映射")
-            layout = _layout(o)
-            used = np.unique(field(o.data.loop_triangles, 'vertices', 3)[ids])
-            remap = np.full(layout[0], -1, dtype=np.int32)
+            # Reuse the F0 sample after dropping unrelated surface islands.
+            used, tri, pos = sample
+            if not pick.all():
+                keep, local = np.unique(tri[pick], return_inverse=True)
+                used, tri, pos = used[keep], local.reshape(-1, 3), pos[keep]
+            positions.append(pos)
+            triangles.append(tri.astype(np.int32) + offset)
+            remap = np.full(layout.vertices, -1, dtype=np.int32)
             remap[used] = np.arange(len(used), dtype=np.int32) + offset
             offset += len(used)
             self.parts.append((obj, layout, ids, used, remap))
             objects.extend([obj.name] * len(ids))
-            mats.extend(np.asarray(layout[-1] or ("",))[layout[3][ids]])
+            mats.extend(np.asarray(layout.slots or ("",))[layout.materials[ids]])
             ids_all.extend(ids)
             regions_all.extend(role)
             self.sources.update(src)
@@ -375,16 +433,13 @@ class BodySurface:
         self.tri_ids = np.array(ids_all, dtype=np.int32)
         self.materials = np.array(mats)
         self.regions = np.array(regions_all)
-        self.xyz, self.faces = self.read(graph)
+        self.xyz, self.faces = np.vstack(positions), np.vstack(triangles)
 
     def read(self, graph):
         p, f = [], []
         for obj, layout, ids, used, remap in self.parts:
             ev = obj.evaluated_get(graph)
-            now = _layout(ev)
-            if any(not np.array_equal(a, b) for a, b in zip(layout, now)):
-                raise RuntimeError(f"{obj.name} 求值拓扑或材质发生变化，已停止采样")
-            tris = remap[field(ev.data.loop_triangles, 'vertices', 3)[ids]]
+            tris = remap[layout.triangles(ev)[ids]]
             if (tris < 0).any():
                 raise RuntimeError(f"{obj.name} 主体顶点映射发生变化")
             p.append(world_mm(ev, used, self.scale))
