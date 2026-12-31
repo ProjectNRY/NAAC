@@ -169,7 +169,7 @@ const help={
     ['只看待复核','勾选后仅保留所选轮次中仍存在穿模或危险近距的重点记录，过滤已达标、观察区、局部接触、接缝及未加重的重复近距；取消勾选可查看全部记录。'],
     ['区间合并','未输入帧号时，同一部位对在连续帧上属性相同的记录合并为一个区间。穿模区间以穿入面积最大帧为代表帧，近距区间以表面间距最小帧为代表帧，该行各列数值均取自此代表帧。输入帧号后切换为该帧的逐条明细。'],
     ['接触分级','表面相交或一个分区完全没入另一分区时记为「穿模」；表面未相交但法向相对且最小间距小于 2 mm 时记为「危险近距」；间距在 2 至 5 mm 之间记为「观察」。「无命中」表示在 5 mm 搜索半径与朝向规则内未检出接触，对应间距留空。'],
-    ['重复近距','系统会将各帧的近距三角面与 F0 参考姿态逐对核对。若某组危险近距与 F0 同位置近距一致且间距未缩小，则归入「重复近距」折叠显示；真实相交、新出现的接触及间距缩小的近距保持常规列出。'],
+    ['基准与近距','求解器会跳过 F0 已相交的三角面组合。相同三角面的近距若未缩小，归入「重复近距」。新增的分区内部自交和加重的初始相交只在「网格警告」中提醒。'],
     ['解剖图距','人体解剖有向图以躯干为起点连接头颈与四肢各段（躯干直接指向头颈、上臂、前臂与大腿）。两部位的图距为从最近共同上游节点到两者的最短有向步数之和，例如躯干与上臂为 1，左右前臂为 2，双手之间为 4。图距大于 2 的跨部位接触优先级更高；相邻部位是否归为局部关节折叠，另依据实际关节活动与接触位置判定。']],
   motion:['动作偏移',
     ['筛选范围与阈值','对比 '+span(firstFrame,lastFrame)+' 区间内原动作与最终保留动作的姿态差异。默认筛选最大关节位移不小于 5 cm 或最大控制骨局部转角不小于 30° 的帧，达到阈值的数值以蓝色标示。两项阈值可分别开关，全部取消后显示区间内所有帧；当前筛选条件同步应用于「动作回放」中的动作偏移片段。'],
@@ -234,7 +234,7 @@ $('files').onclick=()=>{
     }
   }
   section('动作',[['动作库','Actions.blend',!!c.archive],['修复数据','Repair.npz',compared],['动作信息','Action.json']]);
-  section('碰撞',[['剩余风险','Remaining.csv'],['新增与加重','Regressions.csv'],['全部区间','Intervals.csv'],['逐帧接触','Contacts.csv'],['各轮变化','IterationChanges.csv']]);
+    section('碰撞',[['初始相交位置','InitialCrossings.csv'],['动作警告','SelfWarnings.csv'],['剩余风险','Remaining.csv'],['新增与加重','Regressions.csv'],['全部区间','Intervals.csv'],['逐帧接触','Contacts.csv'],['各轮变化','IterationChanges.csv']]);
   section('改动幅度',[['关键帧','Keys.csv'],['峰值摘要','Review.csv'],['逐帧偏移','Motion.csv'],['关节明细','Motion.json'],['投影偏移','Projection.csv'],['屈肘补偿','Elbows.csv',!!c.elbow_review],['暂缓修正','Deferred.csv',!!c.deferred_ik]]);
   section('运行数据',[['迭代记录','Iterations.csv'],['采样耗时','Timing.csv'],['完整数据','Report.json'],['报告说明','README.md'],['求解器署名','Credits.txt']]);
 };
@@ -257,6 +257,7 @@ $('pose').onclick=()=>{
 let tab='watch',time=0,shown=-1,playing=false,speed=1,origin=0,offset=0,tickId=0;
 let series=[],selected=null,chronological=false,scale=1,dx=0,dy=0,drag=null,red=true;
 let looping=false,currentButton=null,hover=null;
+let warningFocus=null;
 const clipsAt=new Map();
 let highlighted=[];
 function highlightFrame(t){
@@ -325,7 +326,16 @@ function drawFrame(g,t,item,red,scale=1,dx=0,dy=0){
     g.strokeStyle='#ff7065';g.lineWidth=1.55/Math.sqrt(scale);g.stroke(line)
    }
   }
-  g.restore()
+   if(g.canvas===player&&warningFocus?.frame===t&&
+      (t===0||!compared||j===Number(!!warningFocus.step))){
+     const [px,py]=warningFocus.screen;
+     g.translate(x+px,py);g.scale(1/scale,1/scale);
+     g.beginPath();g.arc(0,0,18,0,Math.PI*2);
+     g.lineWidth=7;g.strokeStyle='#522a0c';g.stroke();
+     g.lineWidth=4;g.strokeStyle='#ffb42e';g.stroke();
+     g.fillStyle='#ffb42e';g.beginPath();g.arc(0,0,3,0,Math.PI*2);g.fill();
+   }
+   g.restore()
  }
  if(!compared)g.restore();
  else{g.fillStyle='rgba(0,0,0,.35)';g.fillRect(mid-1,0,2,Ht)}
@@ -371,7 +381,11 @@ function present(t){
   $('traceB').textContent=area(d.plot[t][1])+' cm²';
   liveRows(t);highlightFrame(t);draw();
 }
-function jump(t){time=clamp(Math.round(Number(t)||0),0,n-1);resident(time)}
+function jump(t){
+  time=clamp(Math.round(Number(t)||0),0,n-1);
+  if(warningFocus&&warningFocus.frame!==time)warningFocus=null;
+  resident(time)
+}
 function pause(){
   if(!playing)return;
   playing=false;cancelAnimationFrame(tickId);glyph('play','play','播放');
@@ -986,6 +1000,85 @@ function showTab(key){
   }
 }
 for(const b of document.querySelectorAll('[data-tab]'))b.onclick=()=>showTab(b.dataset.tab);
+function setupMeshWarnings(){
+  const {initial=[],later=[]}=d.warnings||{};
+  if(!initial.length&&!later.length)return;
+  const box=$('meshWarnings'),kind=$('warningKind'),region=$('warningRegion');
+  const counts=new Map(),groups=[];
+  const add=(title,rows,filename)=>{
+    if(!rows.length)return;
+    kind.add(new Option(title,String(groups.length)));
+    groups.push({rows,filename});
+  };
+  const summary=[];
+  if(initial.length){
+    for(const r of initial)counts.set(r.name,(counts.get(r.name)||0)+1);
+    summary.push('F0 初始相交 '+fmt(initial.length)+' 对');
+    add('F0 初始相交',initial,'InitialCrossings.csv');
+  }
+  for(const step of [...new Set(later.map(r=>r.step))]){
+    const rows=later.filter(r=>r.step===step),title=step?'最终版':'原动作';
+    summary.push(title+'警告 '+fmt(new Set(rows.map(r=>r.frame)).size)+' 帧');
+    add(title+'动作警告',rows,'SelfWarnings.csv');
+  }
+  $('warningCount').textContent=summary.join('　·　');
+  $('warningParts').textContent=[...counts].map(([name,count])=>name+' '+fmt(count)+' 对').join('　');
+  $('warningParts').hidden=!counts.size;
+  const size=6;
+  let page=0;
+  function locate(r){
+    const t=r.frame??0,[px,py]=r.screen;
+    box.open=false;
+    showTab('watch');
+    warningFocus={frame:t,step:r.step,screen:r.screen};
+    selectRange(t,t,t);
+    setZoom(1);
+    setZoom(4,(px-mid/2)*4/3,(py-Ht/2)*4/3);
+    $('player').scrollIntoView({block:'nearest'});
+  }
+  function populate(){
+    const group=groups[kind.selectedIndex],body=$('warningRows');
+    const rows=group.rows.filter(r=>!region.value||r.name===region.value);
+    const pages=Math.max(1,Math.ceil(rows.length/size));
+    page=clamp(page,0,pages-1);
+    $('warningFile').href=group.filename;
+    $('warningPrev').disabled=page===0;
+    $('warningNext').disabled=page===pages-1;
+    $('warningPage').textContent=(page+1)+' / '+pages;
+    body.replaceChildren();
+    for(const r of rows.slice(page*size,(page+1)*size)){
+      const tr=body.insertRow(),label=tr.insertCell(),mesh=tr.insertCell();
+      label.append(frame(r.frame??0)+'　'+r.name);
+      if(r.frame)label.append(node('small','','新增 '+r.new+' 对 · 加重 '+r.worse+' 对'));
+      for(const side of ['a','b']){
+        const face=r['polygon_'+side],material=r['material_'+side];
+        const name=r['object_'+side]+(material?' · '+material:'');
+        mesh.append(node('div','',name+(face!=null?' · 面 '+face:'')+' · 三角面 '+r['triangle_'+side]));
+      }
+      tr.insertCell().textContent=r.midpoint.map(v=>fix(v,3)).join(', ');
+      const distance=tr.insertCell();
+      distance.textContent=unit(r.length,'mm',3);
+      if(r.frame)distance.append(node('small','',r.previous?'F0 '+unit(r.previous,'mm',3):'新增示例'));
+      const go=node('button','ghost','定位');
+      go.setAttribute('aria-label','定位 '+frame(r.frame??0)+' '+r.name+' 三角面 '+r.triangle_a+' 和 '+r.triangle_b);
+      go.onclick=()=>locate(r);
+      tr.insertCell().append(go);
+    }
+    body.parentElement.parentElement.scrollTop=0;
+  }
+  kind.onchange=()=>{
+    const rows=groups[kind.selectedIndex].rows;
+    region.replaceChildren(new Option('全部部位',''));
+    for(const name of new Set(rows.map(r=>r.name)))region.add(new Option(name,name));
+    page=0;populate();
+  };
+  region.onchange=()=>{page=0;populate()};
+  $('warningPrev').onclick=()=>{page--;populate()};
+  $('warningNext').onclick=()=>{page++;populate()};
+  box.hidden=false;
+  kind.onchange();
+}
+setupMeshWarnings();
 function seekFragment(){
   const m=location.hash.match(/^#F(\d+)$/i);
   if(m){

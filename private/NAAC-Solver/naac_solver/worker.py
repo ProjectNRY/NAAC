@@ -5,7 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from .contact import Detector, StaticNear
+from .contact import BaselineCrossings, Detector, StaticNear, crossing_locations
 from .kinematics import Sample, norm
 from . import markers
 from .patches import PatchMap
@@ -34,16 +34,25 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
     source=base if base is not None else d
     initial=det.contacts(source.x[0],source.f[0])
     reference=StaticNear(source.f[0],initial)
+    baseline=BaselineCrossings(source.f[0],initial,source.region)
     initial_stats = det.local.stats
     counters = np.zeros(11, np.uint64)
     def one(t):
-        h=initial if not t and source is d else det.contacts(d.x[t],d.f[t])
-        patches=pm.measure(t,h,detail=True)
+        raw=initial if not t and source is d else det.contacts(d.x[t],d.f[t])
+        if t:
+            h,muted,warnings,guards=baseline.select(t,d.f[t],raw)
+            patches=pm.measure(t,h,detail=True,physical_hits=raw if muted else None)
+            stats=pm.local.stats
+        else:
+            # Keep F0 in the raw reference rows, outside repair and area targets.
+            h,muted,warnings,patches,stats,guards=raw,0,[],[],np.zeros(5,np.uint64),()
         overlay=markers.extract(d,t,patches)
         return records(pm,t,h,patches,clearance_normals=clearance_normals,
                        reference=reference),markers.compact(patches),overlay,(
-                       initial_stats if not t and source is d else det.local.stats),pm.local.stats
+                       initial_stats if not t and source is d else det.local.stats),stats,muted,warnings,guards
     rows,patches,marks=[],[],[]
+    repeats,alerts=0,[]
+    baseline_guards={}
     waiting=0.
     ready=0 if stream else d.n
     finished=not stream
@@ -64,7 +73,13 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
                     time.sleep(.055)
                     waiting+=time.perf_counter()-start
                     continue
-            for frame,areas,overlay,contacts,shells in pool.map(one,range(len(rows),ready)):
+            for frame,areas,overlay,contacts,shells,muted,warnings,guards in pool.map(one,range(len(rows),ready)):
+                for key in guards:
+                    if key not in baseline_guards:
+                        baseline_guards[key]=np.zeros(d.n,dtype=bool)
+                    baseline_guards[key][len(rows)]=True
+                repeats+=muted
+                alerts.extend(warnings)
                 counters[:6] += contacts
                 counters[6:] += shells
                 rows.append(frame)
@@ -87,6 +102,21 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
                       'build_ns','refit_ns','area_builds','area_refits','area_reuses',
                       'area_build_ns','area_refit_ns'),map(int,counters)))
     markers.write(d.src,marks)
+    # Also cover jobs started from an exported sample, without a UI inspection.
+    with np.load(source.src/'Surface.npz',allow_pickle=False) as surface:
+        if base is None:
+            save(source.src/'InitialCrossings.json',crossing_locations(initial,source.region,surface))
+        if alerts:
+            objects,ids=surface['objects'],surface['triangle_ids']
+            for row in alerts:
+                for side,index in (('a','i'),('b','j')):
+                    k=row.pop(index)
+                    row['object_'+side]=str(objects[k])
+                    row['triangle_'+side]=int(ids[k])
+    save(d.src/'SelfWarnings.json',alerts)
+    d.baseline_guards=baseline_guards
+    d.crossing_summary=dict(baseline_crossings=len(baseline.keys),baseline_repeats=repeats,
+                            self_warning_frames=len({r['frame'] for r in alerts}))
     return rows,patches,d,waiting,False
 
 def metrics(series,original,motion_start,*,include=None):
@@ -171,6 +201,7 @@ def run(folder,step,*,stream=False):
             projection[k]=dict(mean=float(values.mean()),peak=float(values.max()),
                                p95=float(np.percentile(values,95)))
     stats=metrics(series,original,config['motion_start'])
+    stats.update(d.crossing_summary)
     stats.update(repair_start=first,repair_end=last,
                  selected=metrics(series,original,first,include=lambda t:t<=last),
                  outside=metrics(series,original,1,include=lambda t:t<first or t>last),
@@ -197,8 +228,8 @@ def run(folder,step,*,stream=False):
         prior={}
         if step:
             with np.load(src/'Edits.npz') as z: prior={k:z[k] for k in z.files}
-        protected=np.array([frame.get(('LHand','RHand'),{}).get('finger_contact',False)
-                            for frame in series],dtype=bool)
+        protected=np.array([t>0 and frame.get(('LHand','RHand'),{}).get('finger_contact',False)
+                            for t,frame in enumerate(series)],dtype=bool)
         if step:
             protected[np.asarray(load(src/'Protected.json'),dtype=np.intp)]=True
         stats['protected_frames']=int(protected.sum())

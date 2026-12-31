@@ -16,8 +16,9 @@ from naac_solver.jobs import load, save
 
 
 def inspect(request, output):
+    import time
     import numpy as np
-    from naac_solver.contact import Detector, StaticNear
+    from naac_solver.contact import BaselineCrossings, Detector, StaticNear, crossing_locations
     from naac_solver.kinematics import Sample
     from naac_solver.patches import PatchMap
 
@@ -32,20 +33,28 @@ def inspect(request, output):
         detector = Detector(d.f[0], d.weld, d.region)
         result, hits = detector.scan(d.x[0], d.f[0], 0, objects, ids, with_hits=True)
         baseline = result['crossings']
+        locations = crossing_locations(hits, d.region, z)
         if len(d.x) == 2:
             frame = int(z['frame'])
-            result, hits = detector.scan(d.x[1], d.f[1], frame, objects, ids, with_hits=True,
-                                         reference=StaticNear(d.f[0], hits))
+            initial = BaselineCrossings(d.f[0], hits, d.region)
+            reference = StaticNear(d.f[0], hits)
+            start = time.perf_counter()
+            raw = detector.contacts(d.x[1], d.f[1])
+            hits, muted, warnings, _ = initial.select(frame, d.f[1], raw)
+            result = detector.summarize(hits, d.x[1], d.f[1], frame, objects, ids,
+                                        time.perf_counter() - start, reference)
+            result.update(baseline_muted=muted, self_warnings=warnings)
             d.scale = float(z['scale'])
             d.bones, d.aliases, d.parents = z['bones'], z['aliases'], z['parents']
             d.control_roles = z['control_roles']
             d.pose, d.basis = z['pose'], z['basis']
             d._map_controls()
             result['subframe'] = float(z['subframe'])
-            result['patches'] = PatchMap(d).measure(1, hits)
+            result['patches'] = PatchMap(d).measure(1, hits, physical_hits=raw if muted else None)
             for patch in result['patches']:
                 patch['frame'] = frame
     result['baseline_hits'] = baseline
+    result['baseline_locations'] = locations
     result['folded'] = sum(row['static_near'] for row in result['rows'])
     save(output, result)
 

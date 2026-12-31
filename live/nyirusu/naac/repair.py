@@ -327,7 +327,7 @@ class Session:
             for name in ('Faces.npy','FaceRanges.npy','FaceDeltas.bin','Positions.npy','Pose.npz','Weights.npz','Surface.npz',
                          'Pairs.json','Patches.json','Requested.json','Keys.json','Regressions.json','Edits.npz',
                          'Overlay.npz','Protected.json','Prefix.npz','Ready.json','Guidance.npz',
-                         'Deferred.json'):
+                          'Deferred.json','SelfWarnings.json','InitialCrossings.json'):
                 p=sub/name
                 if p.resolve()!=p: continue
                 try:

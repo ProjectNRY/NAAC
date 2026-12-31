@@ -26,6 +26,101 @@ def _core():
     return _LIB.cc_pairs
 
 
+def crossing_locations(hits, regions, surface):
+    """Every F0 intersection, in the original evaluated objects' numbering."""
+    objects, ids = surface['objects'], surface['triangle_ids']
+    polygons = surface.get('polygon_ids')
+    materials = surface.get('materials')
+    rows = []
+    for h in hits[hits['length'] > 0]:
+        i, j = int(h['i']), int(h['j'])
+        if (regions[i], i) > (regions[j], j):
+            i, j = j, i
+        a, b = str(regions[i]), str(regions[j])
+        row = dict(name=CN[a] + ('自身' if a == b else ' / ' + CN[b]),
+                   length=float(h['length']), midpoint=((h['a'] + h['b']) * .5).tolist())
+        for side, k in (('a', i), ('b', j)):
+            row['object_' + side] = str(objects[k])
+            row['triangle_' + side] = int(ids[k])
+            row['polygon_' + side] = int(polygons[k]) if polygons is not None else None
+            row['material_' + side] = str(materials[k]) if materials is not None else ''
+        rows.append(row)
+    return sorted(rows, key=lambda r: (r['name'], -r['length'], r['triangle_a'], r['triangle_b']))
+
+
+class BaselineCrossings:
+    """Immutable F0 triangle pairs shared by all frame workers and repair passes."""
+    # Intersection-line length is in mm. Ignore sub-0.01 mm evaluation noise.
+    tolerance = .01
+
+    def __init__(self, faces, hits, regions):
+        self.faces = faces
+        self.regions = regions
+        cuts = hits[hits['length'] > 0]
+        keys = self._keys(cuts)
+        order = np.argsort(keys)
+        self.keys = keys[order]
+        self.lengths = cuts['length'][order]
+
+    def _keys(self, hits):
+        i, j = hits['i'], hits['j']
+        return np.minimum(i, j).astype(np.int64) * len(self.faces) + np.maximum(i, j)
+
+    def select(self, frame, faces, raw):
+        """Remove repeats before measuring patches. Keep new hits on either face."""
+        reference = np.zeros(len(raw), dtype=np.float64)
+        if len(self.keys):
+            keys = self._keys(raw)
+            pos = np.minimum(np.searchsorted(self.keys, keys), len(self.keys) - 1)
+            matched = np.flatnonzero(self.keys[pos] == keys)
+            # A polygon can change its triangulation without changing slot IDs.
+            for side in ('i', 'j'):
+                ids = raw[side][matched]
+                same = np.all(np.sort(faces[ids], axis=1) == np.sort(self.faces[ids], axis=1), axis=1)
+                matched = matched[same]
+            reference[matched] = self.lengths[pos[matched]]
+        # Never move the rig to correct an existing model defect, even if its
+        # intersection length grows. Growth is a warning, not a repair target.
+        muted = reference > 0
+        repeated = int(np.count_nonzero(muted & (raw['length'] > 0)))
+        active = raw
+        guards = set()
+        if muted.any():
+            active = raw[~muted]
+            # The proxy solver groups the hip with the torso. A baseline contact
+            # can constrain regression but must not by itself request a gap.
+            for i, j in zip(raw['i'][muted], raw['j'][muted]):
+                a, b = self.regions[i], self.regions[j]
+                if a == b:
+                    continue
+                pair = tuple(sorted('Torso' if r == 'Hip' else str(r) for r in (a,b)))
+                if pair[0] != pair[1]:
+                    guards.add(pair)
+        cuts = np.flatnonzero(raw['length'] > np.where(muted, reference + self.tolerance, 0.))
+        warnings = []
+        if len(cuts):
+            a = self.regions[raw['i'][cuts]]
+            b = self.regions[raw['j'][cuts]]
+            # New cross-part contacts stay in the normal repair path. New
+            # intra-region cuts and worsened baseline pairs only need a warning.
+            same = (a == b) | (np.isin(a, ('Hip', 'Torso')) & np.isin(b, ('Hip', 'Torso')))
+            groups = {}
+            for k in cuts[same | muted[cuts]]:
+                pair = tuple(sorted((str(self.regions[raw['i'][k]]), str(self.regions[raw['j'][k]]))))
+                groups.setdefault(pair, []).append(k)
+            for (left, right), ids in sorted(groups.items()):
+                grown = int(np.count_nonzero(reference[ids]))
+                k = ids[np.argmax(raw['length'][ids] - reference[ids])]
+                hit = raw[k]
+                name = CN[left] + ('自身' if left == right else ' / ' + CN[right])
+                warnings.append(dict(frame=int(frame), name=name,
+                                     new=len(ids)-grown, worse=grown,
+                                     i=int(hit['i']), j=int(hit['j']),
+                                     length=float(hit['length']), previous=float(reference[k]),
+                                     midpoint=((hit['a'] + hit['b']) * .5).tolist()))
+        return active, repeated, warnings, guards
+
+
 class StaticNear:
     """Match every close face pair in a region to the same two F0 triangles.
 
@@ -108,6 +203,10 @@ class Detector:
         elapsed = time.perf_counter() - t
         if save_hits is not None:
             np.save(save_hits, hits, allow_pickle=False)
+        report = self.summarize(hits, positions, faces, frame, objects, indices, elapsed, reference)
+        return (report, hits) if with_hits else report
+
+    def summarize(self, hits, positions, faces, frame, objects, indices, elapsed, reference):
         a, b = self.ids[hits["i"]], self.ids[hits["j"]]
         group = np.minimum(a, b) * self.n + np.maximum(a, b)
         rows = []
@@ -131,5 +230,5 @@ class Detector:
         report = dict(frame=int(frame), faces=len(faces), vertices=len(positions), seconds=elapsed,
                     crossings=sum(r['crossings'] for r in rows),
                     near_pairs=sum(r['distance'] < 2 and not r['crossings'] for r in rows),
-                    rows=rows)
-        return (report, hits) if with_hits else report
+                      rows=rows)
+        return report

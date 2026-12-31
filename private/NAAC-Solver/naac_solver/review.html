@@ -44,6 +44,26 @@
       <button data-help="counts" title="穿模帧统计说明"></button>
     </div>
   </div>
+  <details id="meshWarnings" class="card" hidden>
+    <summary><strong>网格警告</strong> <span id="warningCount"></span> <span class="warningHint">查看位置与排查建议</span></summary>
+    <div class="warningBody">
+      <p id="warningParts"></p>
+      <p>求解器会跳过 F0 已相交的三角面组合。新增的分区内部自交和加重的初始相交只警告。交线比 F0 增长超过 0.01 mm 记为加重。动作警告按帧和部位列出，定位到该组交线增长最多的一对。</p>
+      <p>点击「定位」查看橙圈标出的交线中点。回到 Blender 的 F0 核对参考姿态和碰撞范围，再检查该处是否有重复面、局部折叠或异常权重。面号取自求值网格，从 0 开始。若修改器改变了拓扑，请按标记和世界坐标定位。</p>
+      <div class="warningTools">
+        <select id="warningKind" aria-label="警告类型"></select>
+        <select id="warningRegion" aria-label="筛选警告部位"></select>
+        <a id="warningFile" class="ghost" download>下载明细</a>
+        <button class="ghost" id="warningPrev">上一页</button>
+        <span id="warningPage" class="num" aria-live="polite"></span>
+        <button class="ghost" id="warningNext">下一页</button>
+      </div>
+      <div class="warningTable"><table>
+        <thead><tr><th>帧与部位</th><th>网格与面编号</th><th>世界坐标 XYZ（mm）</th><th>交线长度</th><th>回放</th></tr></thead>
+        <tbody id="warningRows"></tbody>
+      </table></div>
+    </div>
+  </details>
   <section id="page-watch" aria-label="动作回放">
     <div id="desk">
       <div id="player" class="card">

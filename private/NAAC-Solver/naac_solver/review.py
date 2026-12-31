@@ -187,7 +187,44 @@ def _pending(e):
             and e['state'] in ('residual','untried','blocked'))
 
 
-def _markdown(info,history,rows,intervals,peaks):
+def _warning_report(folder, out, best, cam):
+    """Retain all F0 face pairs and one example per later frame and body region."""
+    from .playback import Projection
+    projection = Projection(cam)
+    initial = load(folder/'0'/'InitialCrossings.json', optional=True)
+    if initial is None:
+        baseline = load(folder/'0'/'Baseline.json', optional=True) or {}
+        initial = baseline.get('baseline_locations', [])
+    later = []
+    for step in sorted({0, best}):
+        for row in load(folder/str(step)/'SelfWarnings.json', optional=True) or []:
+            later.append(dict(row, step=step))
+    for group in (initial, later):
+        for row in group:
+            xy = projection.screen(np.asarray(row['midpoint']), row.get('frame', 0), 0)
+            row['screen'] = (xy.astype(float) / 16.).tolist()
+
+    def text(value):
+        # Spreadsheet readers must treat user-provided mesh and material names as text.
+        return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
+    def faces(r):
+        for side in ('a', 'b'):
+            yield text(r['object_'+side])
+            yield text(r['material_'+side])
+            yield r['polygon_'+side]
+            yield r['triangle_'+side]
+    write_csv(out/'InitialCrossings.csv',
+              '部位|对象甲|材质甲|面甲|三角面甲|对象乙|材质乙|面乙|三角面乙|世界Xmm|世界Ymm|世界Zmm|交线长度mm',
+              ([r['name'], *faces(r), *r['midpoint'], r['length']] for r in initial))
+    write_csv(out/'SelfWarnings.csv',
+              '轮次|帧|部位|新增对数|加重对数|示例对象甲|三角面甲|示例对象乙|三角面乙|世界Xmm|世界Ymm|世界Zmm|示例F0交线mm|示例当前交线mm',
+              ([r['step'], r['frame'], r['name'], r['new'], r['worse'],
+                text(r['object_a']), r['triangle_a'], text(r['object_b']), r['triangle_b'],
+                *r['midpoint'], r['previous'], r['length']] for r in later))
+    return dict(initial=initial, later=later)
+
+
+def _markdown(info,history,rows,intervals,peaks,warnings):
     best=info['best']
     end=history[best]
     custom=info['range_mode']=='CUSTOM'
@@ -220,6 +257,29 @@ def _markdown(info,history,rows,intervals,peaks):
       overview,
       '',
       scope_line]
+    initial, later = warnings['initial'], warnings['later']
+    if initial or later:
+        lines+=['', '## 网格警告', '']
+    if initial:
+        lines+=[f"F0 有 {len(initial):,} 对三角面相交。求解器会跳过这些三角面组合。"
+                "在[交互式报告](Review.html#F0)中展开「网格警告」，点击「定位」查看交点。", '',
+                '| 部位 | 三角面对数 | 示例面编号 | 示例交线中点 XYZ（mm） |',
+                '|---|---:|---|---|']
+        for name, count in Counter(r['name'] for r in initial).items():
+            r=next(row for row in initial if row['name']==name)
+            xyz=', '.join(f'{v:.3f}' for v in r['midpoint'])
+            lines.append(f"| {name} | {count} | {r['polygon_a']} / {r['polygon_b']} | {xyz} |")
+        lines+=['', '[初始相交明细](InitialCrossings.csv)列出双方的对象、材质、面编号和世界坐标。'
+                '在 Blender 回到 F0，先核对参考姿态，再检查标记附近是否有重复面、局部折叠或蒙皮权重异常。'
+                '面编号从 0 开始，来自求值网格。修改器改变拓扑时请以回放标记和坐标为准。']
+    if later:
+        lines+=['', '新增的分区内部自交和加重的初始相交只警告，任务继续。'
+                '同一对三角面的交线比 F0 增长超过 0.01 mm 时记为加重。'
+                '[动作警告明细](SelfWarnings.csv)按帧和部位列出数量与示例位置。']
+        for step in sorted({r['step'] for r in later}):
+            frames={r['frame'] for r in later if r['step']==step}
+            title='原动作' if step==0 else f'第 {step} 轮'
+            lines.append(f"- {title}有 {len(frames):,} 帧出现网格警告，首次出现在 F{min(frames)}。")
     if custom:
         lines+=['',
                 f"本次任务仅修正选区 {span}。选区之外另有 {end['outside']['cross']['frames']} 帧存在穿模、{end['outside']['danger']['frames']} 帧存在危险近距，均仅作复查而不修改。自 F{info['motion_start']} 起的整段统计记录在 [Iterations.csv](Iterations.csv) 中。"]
@@ -390,6 +450,7 @@ def publish(folder,last,*,progress=None):
         if digits:
             info['fingers']['max_basis_delta']=float(np.max(abs(base.basis[:,digits]-fit.basis[:,digits])))
     cam=playback.prepare(folder,base,fit,progress)
+    warnings=_warning_report(folder,out,best,cam)
     info['playback']={k:cam[k] for k in ('frames','width','height','fps','ext','renderer','seconds')}
     info['scale']=base.scale
     if best and info['preview']:
@@ -446,7 +507,7 @@ def publish(folder,last,*,progress=None):
     plot=[[max((v['area']*.01 for v in frame.values() if v['policy']=='strict'),default=0.)
            for frame in pair] for pair in zip(original,final)]
     vectors={e['frame']:f"{e['joint']} 位移 {e['mm']:.1f} mm　{e['control']} 转角 {e['angle']:.1f}°" for e in frames}
-    data=dict(format='character-collision-6',config=info,history=history,graph=EDGES,
+    data=dict(format='character-collision-6',config=info,history=history,graph=EDGES,warnings=warnings,
               contact_rounds=contact_rounds,motion_frames=pack_motion(frames),
               intervals=intervals,peaks=peaks,rows=by_frame,plot=plot,vectors=vectors,
               kinds=KINDS,outcome=OUTCOME,groups=GROUP,policies=POLICY)
@@ -463,5 +524,5 @@ def publish(folder,last,*,progress=None):
     payload=json.dumps(data,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<',r'\u003c')
     playback.render_page(folder,out/'Review.html',page,payload,base,fit,cam,progress)
     (out/'Credits.txt').write_text(CREDIT+'\n',encoding='utf8')
-    (out/'README.md').write_text(_markdown(info,history,rows,intervals,peaks)
+    (out/'README.md').write_text(_markdown(info,history,rows,intervals,peaks,warnings)
                                  +'\n## 求解器署名\n\n'+CREDIT+'\n',encoding='utf8')

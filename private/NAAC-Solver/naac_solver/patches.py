@@ -337,7 +337,7 @@ class PatchMap:
             rows.append(row)
         return rows
 
-    def measure(self, t, hits=None, *, detail=False):
+    def measure(self, t, hits=None, *, detail=False, physical_hits=None):
         d=self.d
         stats=self.local.stats=np.zeros(5,np.uint64)
         reuse=self.reuse and np.array_equal(d.f[t],d.f[0])
@@ -351,7 +351,13 @@ class PatchMap:
         x=d.x[t]
         f=d.weld[d.f[t]]
         surfaces={}
-        rows=self._contained(t,h,detail)
+        # A muted intersection still rules out complete containment. Never
+        # seed an actionable patch with it or mistake it for a closed shell.
+        physical = h
+        if physical_hits is not None:
+            physical = physical_hits[physical_hits['length'] > 0]
+            physical = physical[~t_junctions(d,t,physical)]
+        rows=self._contained(t,physical,detail)
         def geometry(k):
             if k not in surfaces:
                 shell=self.shells[k]

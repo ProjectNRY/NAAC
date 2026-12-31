@@ -90,8 +90,8 @@ class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
     @classmethod
     def description(cls,context,properties):
         if properties.scan_only:
-            return '从 F0 检查到场景末帧并生成报告，不创建修复版'
-        return '逐轮复查全段，保留原动作，可在完成后自动切换修复版'
+            return '检查全段并生成报告。F0 初始相交仅记录位置，不中止检测'
+        return '保留原动作并逐轮复查。F0 初始相交不参与修正，可在报告的网格警告中定位'
 
     def execute(self,context):
         opts=context.window_manager.live_nyirusu_naac
@@ -307,6 +307,12 @@ def _result(layout,context,rig,state,ready):
     brief=state.get('summary')
     if brief:
         before=state['before']
+        if brief.get('baseline_crossings'):
+            _line(box,'F0 初始相交 · 见报告定位',f"{brief['baseline_crossings']:,} 对",'INFO')
+        if brief.get('self_warning_frames') or before.get('self_warning_frames'):
+            frames=brief.get('self_warning_frames',0)
+            value=f"{before.get('self_warning_frames',0):,} → {frames:,} 帧" if selected else f'{frames:,} 帧'
+            _line(box,'新增自交或初始相交加重',value,'INFO')
         if state['range_mode']=='CUSTOM':
             _line(box,'本次选区',_span(state['repair_start'],state['repair_end']))
             outside=brief['outside']
@@ -330,11 +336,16 @@ def _result(layout,context,rig,state,ready):
 def _single(layout,info):
     box=layout.box()
     _line(box,f"F{info['frame']}  单帧检查",f"{info['elapsed']:.2f} 秒")
-    _line(box,'相交',f"{info['crossings']:,} 对")
+    _line(box,'当前相交' if info['frame'] else 'F0 初始相交',f"{info['crossings']:,} 对")
     folded=info['folded']
     _line(box,'危险近距',f"{info['near_pairs']-folded} 组")
-    if info['frame'] and info.get('baseline_hits'):
-        box.label(text=f"F0 相交 {info['baseline_hits']} 对",icon='ERROR')
+    if info.get('baseline_hits'):
+        if info['frame']:
+            _line(box,'已忽略的 F0 重复相交',f"{info.get('baseline_muted',0):,} 对",'INFO')
+        else:
+            box.label(text='初始相交仅记录，不阻止解算',icon='INFO')
+    for warning in info.get('self_warnings',()):
+        _line(box,warning['name'],f"新增 {warning['new']} 对 · 加重 {warning['worse']} 对",'INFO')
     if 'patches' in info:
         main = {}
         for patch in info["patches"]:
@@ -351,6 +362,21 @@ def _single(layout,info):
                 continue
             value=f"{r['crossings']:,} 对" if r['crossings'] else f"{r['distance']:.3f} mm"
             _line(details,r['name'].replace(' / ','与'),value)
+    if info.get('baseline_locations'):
+        locations=_section(layout,'InitialCrossings',f"F0 相交位置  {info['baseline_hits']} 对")
+        if locations is not None:
+            locations.label(text='求值网格面编号从 0 开始，坐标单位为毫米')
+            for row in info['baseline_locations']:
+                location=locations.box()
+                _line(location,row['name'],f"{row['length']:.3f} mm")
+                for side in ('a','b'):
+                    obj=row['object_'+side]
+                    material=row['material_'+side]
+                    face=row['polygon_'+side]
+                    location.label(text=f"{obj} · {material}",translate=False)
+                    location.label(text=f"面 {face} · 三角面 {row['triangle_'+side]}",translate=False)
+                x,y,z=row['midpoint']
+                location.label(text=f"X {x:.2f}   Y {y:.2f}   Z {z:.2f}",translate=False)
     if folded:
         static=_section(layout,'StaticNear',f'重复近距  {folded} 组')
         if static is not None:

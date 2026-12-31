@@ -3,7 +3,7 @@
 bl_info = {
     "name": "NAAC-Plugin",
     "author": "CyanFalse (ProjectNRY)",
-    "version": (0, 9, 2),
+    "version": (0, 9, 3),
     "blender": (4, 4, 0),
     "location": "View3D > Sidebar > NAAC-Plugin",
     "description": "MMD 动作穿模检测与修复",

@@ -112,11 +112,18 @@ def start_job(program, work, step, *, report, stream):
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+def surface_ids(mesh):
+    """Map collision triangles to the evaluated F0 mesh, including n-gons."""
+    return dict(objects=mesh.objects, triangle_ids=mesh.tri_ids, materials=mesh.materials,
+                polygon_ids=np.concatenate([layout.polygons[ids]
+                                            for _, layout, ids, _, _ in mesh.parts]))
+
+
 def inspect(mesh, weld, *, current=None, program=None):
     """Transfer one reference mesh or a pair of poses in a single request."""
     program = program or executable()
     data = dict(positions=mesh.xyz[None], faces=mesh.faces[None], regions=mesh.regions,
-                weld=weld, objects=mesh.objects, triangle_ids=mesh.tri_ids)
+                weld=weld, **surface_ids(mesh))
     if current is not None:
         frame, subframe, xyz, triangles, track = current
         data.update(positions=np.stack((mesh.xyz, xyz)), faces=np.stack((mesh.faces, triangles)),

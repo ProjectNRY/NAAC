@@ -1,4 +1,4 @@
-# NAAC-Solver 0.9.2
+# NAAC-Solver 0.9.3
 
 [English](README.md) | 简体中文
 
@@ -18,7 +18,7 @@ cmake --install build --config Release --prefix naac_solver
 
 ## 与 Blender（NAAC-Plugin）配合使用
 
-将 `NAAC-Solver-0.9.2.zip` 解压至独立目录并保持完整的 `NAACSolver` 文件夹结构，随后在同版本的 NAAC-Plugin 中选择其中的 `NAACSolver.py`。若求解器已放置在 `live_nyirusu_naac/NAACSolver/` 目录中，保持路径留空即可自动识别。求解器使用 Blender 自带的 Python 与 NumPy 运行，并根据操作系统自动加载 `NAACSolver.dll`（Windows）或 `NAACSolver.so`（Linux）。
+将 `NAAC-Solver-0.9.3.zip` 解压至独立目录并保持完整的 `NAACSolver` 文件夹结构，随后在同版本的 NAAC-Plugin 中选择其中的 `NAACSolver.py`。若求解器已放置在 `live_nyirusu_naac/NAACSolver/` 目录中，保持路径留空即可自动识别。求解器使用 Blender 自带的 Python 与 NumPy 运行，并根据操作系统自动加载 `NAACSolver.dll`（Windows）或 `NAACSolver.so`（Linux）。
 
 ## 独立命令行运行
 

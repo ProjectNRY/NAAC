@@ -12,15 +12,15 @@ Each release provides two cross-platform ZIP packages shared by Windows x64 and 
 
 | Package | Contents |
 | --- | --- |
-| `NAAC-Plugin-0.9.2.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
-| `NAAC-Solver-0.9.2.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
+| `NAAC-Plugin-0.9.3.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
+| `NAAC-Solver-0.9.3.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
 
 ### Installation Steps
 
 1. In Blender 4.4 or newer, install and enable **MMD Tools**.
-2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.2.zip`, and enable the add-on.
+2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.3.zip`, and enable the add-on.
    - With only NAAC-Plugin installed, you can check body scope, export captures, and reconstruct actions from existing reports under **Tools** (`工具`).
-3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.2.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
+3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.3.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
 4. In either the add-on preferences or the sidebar's **Solver** (`求解器`) field, select `NAACSolver.py`. The solver automatically loads `NAACSolver.dll` on Windows or `NAACSolver.so` on Linux using Blender's bundled Python and NumPy.
 
 If your installation package already bundles `live_nyirusu_naac/NAACSolver/NAACSolver.py` (for example, a merged package built with `tools/merge.py`), skip steps 3–4 and leave the solver path empty for automatic detection. A manually configured path always takes precedence; clearing it restores automatic lookup.
@@ -100,11 +100,15 @@ During sampling, NAAC selects the mesh reading path automatically for each mesh 
 
 Both paths validate mesh topology and material assignments on every frame and abort sampling if either changes.
 
-### F0 Validation and Static Proximity Folding
+### Locating F0 Intersections and Motion Warnings
 
-If F0 contains actual skin intersections, full-range jobs stop immediately; use **Tools → Inspect F0** (`工具 → 检查 F0`) to diagnose your reference pose.
+Both detection and repair continue when skin triangles intersect at F0. NAAC records those pairs, preserves the F0 pose and mesh, and excludes matching pairs from repair on later frames. The match requires the same triangles and vertex IDs. Other contacts on either body part remain detectable.
 
-During review, repeated proximity that remains on the same F0 triangle pairs without decreasing in separation distance is folded out of alert highlights. New triangle contacts, worsened proximity, and actual intersections are never folded. Folding affects alert presentation only—the solver, raw counts, and exported data retain all records. You can inspect folded pairs under **Contact Details** (`碰撞明细`) or filter by the `F0重复近距` column in CSV exports.
+In `Review.html`, expand **Mesh warnings** (`网格警告`), choose a region, and click **Locate** (`定位`). The player zooms in and marks the midpoint of the intersection line in orange. **Tools → Inspect F0 → F0 locations** (`工具 → 检查 F0 → F0 相交位置`) also lists objects, materials, zero-based evaluated face IDs, and world coordinates. Check the reference pose and body scope first, then look for duplicate faces, folds, or incorrect weights. If modifiers change topology, use the marker and world coordinates.
+
+- `InitialCrossings.csv` lists every intersecting F0 triangle pair. Several pairs can belong to the same overlap.
+- `SelfWarnings.csv` groups new intra-region intersections and worsened initial contacts by pass, frame, and region. Each row includes the pair with the greatest increase in intersection length. Pass 0 is the original action. Growth over 0.01 mm relative to F0 produces a warning without stopping the job. Line length does not measure penetration depth.
+- New cross-part pairs follow the usual detection and repair policies. Unchanged F0 proximity warnings are folded in the UI and identified by the `F0重复近距` CSV column.
 
 ### Interactive Report (`Review.html`)
 

@@ -298,6 +298,7 @@ class MotionFit:
         self.screen=screen
         self.g=g=Parts(d,refined=step>=3)
         self.records=records
+        self.baseline_guards=getattr(d,'baseline_guards',{})
         self.fine=finger_envelope(protected,d.fps)
         enabled={k for k in available if k in d.tags}
         required=set()
@@ -747,6 +748,11 @@ class MotionFit:
             dist=distance(*key)
             measured=self.weights.get(key)
             pressure=measured[ii[mask]] if measured is not None else np.zeros(mask.sum())
+            # A neighbouring edit must not pull apart a pre-existing overlap.
+            # A new, actionable contact on the same regions still takes priority.
+            baseline=self.baseline_guards.get(key)
+            if baseline is not None:
+                guard[mask] |= baseline[ii[mask]] & (pressure<=0.)
             tier=1.7 if dist>2 else 1.22 if dist==2 else 1.
             weight[mask]=tier*(1.+np.minimum(1.,np.sqrt(pressure/100.)))
             # Neighbours not yet in conflict remain constraints when moving a

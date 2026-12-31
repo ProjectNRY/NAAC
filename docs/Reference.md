@@ -2,7 +2,7 @@
 
 English | [简体中文](Reference.zh-CN.md)
 
-This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.2.
+This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.3.
 
 ## Module and Operator Naming
 
@@ -124,7 +124,8 @@ Switch to Object Mode, pause playback, and expand **Tools** (`工具`) in the NA
 
 - **Inspect F0** (`检查 F0`): Evaluates the mesh at frame 0 (where the neutral reference pose should reside). Respects the rigid-body and mesh-isolation toggles.
 - **Inspect Current Frame** (`检查当前帧`): Builds body scope at F0, evaluates the current frame, and restores the playhead. Results are sorted by largest single-patch penetration area per region pair, with full containment highlighted, local articulated folds listed separately, and proximity/raw intersection summaries at the bottom. Never modifies models, actions, or modifiers.
-- **Batch Capture (Python)**: Import `from live.nyirusu.naac.capture import capture` and call `capture(bpy.context, directory, end=0)`, where `directory` is a dedicated capture cache folder and `end` is the final frame to capture. A positive `end` streams batches via Blender timers and stops early if F0 has crossings. Status is written to `Sample.json` and baseline results to `Baseline.json`. Keep the scene and playhead untouched during capture.
+- **Batch Capture (Python)** uses `from live.nyirusu.naac.capture import capture`. Call `capture(bpy.context, directory, end=0)` with a dedicated cache directory and the last frame to capture. A positive `end` streams batches via Blender timers. Status goes to `Sample.json`. By default, capture writes F0 intersections to `Baseline.json` and continues. Keep the scene and playhead untouched during capture.
+- **Baseline intersections** match unordered triangle pairs and their vertex sets against the original F0 on every pass. Matching pairs are excluded before repair targets are calculated. Other pairs remain eligible. New intra-region intersections and increases in intersection length over 0.01 mm relative to F0 generate non-blocking warnings. See [locating intersections](Usage.md#locating-f0-intersections-and-motion-warnings).
 - **Export Sample** (`导出采样`): Evaluates and exports mesh/skeleton capture files without running collision checks. Also callable from Python via `repair.export_sample(bpy.context, directory)`.
 - **Offline Analysis (CLI)**: From the solver directory, run:
 
@@ -136,11 +137,18 @@ Switch to Object Mode, pause playback, and expand **Tools** (`工具`) in the NA
 
 ## Rig Identification and Body Scope
 
-NAAC-Plugin reads PMX original bone names from MMD Tools (`mmd_bone.name_j`), identifies control bones, and records each bone's role in the capture metadata. NAAC-Solver locates control bones solely from those recorded roles; Blender bone names are used only to access actual bones, vertex groups, and FCurves.
+NAAC first maps deform bones by their original PMX names in MMD Tools (`mmd_bone.name_j`). For example, `左足D`, `左ひざD`, and `左足首D` map to the left thigh, shin, and foot. Surface classification also accepts names such as `足D.L` and `ひざD.R`, with a dot, underscore, or hyphen before the side. When the PMX name gives no region, NAAC checks the Blender bone name for a side suffix. Control bones still use the PMX identities, and the solver locates them through the recorded control roles.
 
 Deform weights partition the body surface into **15 anatomical regions**: head/neck, torso, pelvis/hip, and left/right upper arm, forearm, hand, thigh, shin, and foot.
 
-By default, NAAC selects meshes bound to the target armature whose material names match standard human skin materials, keeping the largest connected component per region at rest pose and requiring all 15 regions. For non-standard models, override scope explicitly in either of two ways:
+Automatic selection processes meshes bound to the target armature in this order.
+
+1. Sum the deform weights of each triangle's three vertices by region and choose the highest total. Both legs can share a material.
+2. Identify known skin surfaces by material name, including split names such as `肌足.L`. Exclude remaining materials whose names indicate footwear, clothing, hair, or accessories.
+3. If known skin covers only part of the body, examine unknown material slots containing missing regions. A candidate island must supply a missing region and share at least two edges with known skin. Seam matching uses a 0.005 mm tolerance in world space and can cross object boundaries. Matching weights, a single point, or a single edge alone cannot qualify an island.
+4. Keep the main connected surface by area for each region and require all 15 regions. Errors distinguish missing weighted triangles from weighted regions with no confirmed skin.
+
+If no skin material is recognized or separate surfaces cannot be confirmed by their seams, specify the scope explicitly.
 
 1. **Armature custom property (`BodyCollisionScope`)**: Add a string custom property named `BodyCollisionScope` on the armature object containing JSON rules, such as `{"MeshName":{"slots":[0,1]}}` (0-based material slot indices) or `{"MeshName":{"all":true}}`.
 2. **Vertex group (`CollisionBody`)**: Create a vertex group named `CollisionBody` only on body meshes; triangles whose three vertices all have weights ≥ 0.5 are included.

@@ -61,7 +61,7 @@ def merge(folder, version):
             raise ValueError("请在输入目录放入一对发布包，或用 --version 指定版本")
         version = candidates[0].stem.removeprefix("NAAC-Plugin-")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("版本号格式应为 0.9.2")
+        raise ValueError("版本号格式应为 0.9.3")
 
     plugin = read_zip(folder / f"NAAC-Plugin-{version}.zip", ADDON)
     solver = read_zip(folder / f"NAAC-Solver-{version}.zip", SOLVER)
@@ -107,7 +107,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path(__file__).resolve().parents[1] / "dist",
                         help="两个 ZIP 所在目录，默认使用仓库的 dist/")
-    parser.add_argument("--version", help="目录中有多个版本时指定，例如 0.9.2")
+    parser.add_argument("--version", help="目录中有多个版本时指定，例如 0.9.3")
     args = parser.parse_args()
     try:
         print(merge(args.dir.resolve(), args.version))

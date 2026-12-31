@@ -59,16 +59,15 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
             meta.update(disable_rigid_body=stage.disable_rigid_body, mute_other_meshes=stage.mute_other_meshes,
                         hidden_meshes=stage.hidden, muted_meshes=stage.muted, fallback=stage.fallback)
         weld = seam_ids(obj.xyz)
-        baseline = None
         if check_baseline:
             baseline = bridge.inspect(obj, weld, program=program)
             bridge.save(out / "Baseline.json", baseline)
-            if end and baseline["crossings"]:
-                raise RuntimeError(f"F0 存在 {baseline['crossings']} 对相交，请先处理基准网格")
+            # Existing F0 intersections are reported separately. Keep the full
+            # surface so new contacts on the same body parts remain detectable.
+            meta['baseline_crossings'] = baseline['crossings']
         meta.update(rig=stage.names[obj.rig.name] if stage else obj.rig.name, regions=sorted(set(obj.regions)), bone_keys=obj.sources,
                     vertices=len(obj.xyz), triangles=len(obj.faces))
-        np.savez(out/'Surface.npz', weld=weld, regions=obj.regions, objects=obj.objects,
-                 triangle_ids=obj.tri_ids, materials=obj.materials)
+        np.savez(out/'Surface.npz', weld=weld, regions=obj.regions, **bridge.surface_ids(obj))
         xyz = np.lib.format.open_memmap(out/'Positions.npy', mode='w+', dtype=np.float64,
                                         shape=(end+1, *obj.xyz.shape))
         triangles = FaceWriter(out, end+1, obj.faces, obj.fixed)

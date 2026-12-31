@@ -12,7 +12,7 @@ Each job uses its own isolated directory. File paths may contain spaces and Unic
 
 ### Subcommands
 
-- **`check`**: Prints JSON reporting the solver version, protocol version, and native library ABI (`0.9.2` uses protocol `3` and ABI `4`).
+- **`check`**: Prints JSON reporting the solver version, protocol version, and native library ABI (`0.9.3` uses protocol `3` and ABI `4`).
 - **`skin-check <Capture> [--candidate <OtherCapture>]`**: Compares CPU linear blend skinning against Blender's actual evaluated meshes. By default, predicts every frame from F0; when `--candidate` is supplied, predicts each candidate frame from the corresponding frame of the original capture. Prints RMSE and peak error (mm), unbound vertex count, skin limits, and estimated time per frame. Read-only diagnostic tool.
 - **`inspect <Frame.npz> <Frame.json>`**: Reads F0 and optionally a second pose, writing intersecting faces and proximity groups to `Frame.json`. Required keys: `positions`, `faces`, `weld`, `regions`, `objects`, `triangle_ids`. Two-frame requests must also supply `frame`, `subframe`, `scale`, `bones`, `aliases`, `control_roles`, `parents`, `pose`, and `basis`.
 - **`analyze <Capture> [--motion-start 1]`**: Generates `Recheck/` tables from a completed capture directory. Optional flags: `--save-hits`, `--spacing 1.35`, `--threshold 0`, `--workers 6`, and `--no-priority` (when no armature is present).
@@ -30,7 +30,7 @@ All coordinates are in world-space millimeters. Frame indices are 0-based and al
 | `Faces.npy` | `int32 [1, F, 3]` reference triangle table at F0 |
 | `FaceRanges.npy` | `int64 [T, 2]` giving `[byte_offset, record_count]` per frame |
 | `FaceDeltas.bin` | Little-endian `int32` records read by byte offset: if `record_count > 0`, each record stores `[face_id, v0, v1, v2]`; if `0`, reuse F0 faces; if `-1`, read a full `F × 3` face table |
-| `Surface.npz` | `weld [V]`, plus `regions`, `objects`, `triangle_ids`, and `materials [F]` |
+| `Surface.npz` | `weld [V]`, plus `regions`, `objects`, `triangle_ids`, `materials`, and optional evaluated F0 polygon indices `polygon_ids`, each of shape `[F]` |
 | `Weights.npz` | `weights [V, B]`, `bones`, `aliases`, `roles`, `control_roles`, `deform`, `parents [B]`, `rest [B, 4, 4]`, `world [4, 4]`, `scale`, and `skin_limits` |
 | `Pose.npz` | `pose` and `basis [T, B, 4, 4]` (world-space and local-space bone transforms) |
 | `Guidance.npz` | Optional reference camera `matrices [T, 3, 4]` and `near [T]` |

@@ -81,6 +81,20 @@ h2{font-size:15px;letter-spacing:-.2px;font-weight:600}
 
 /* Viewer and transport */
 .card{background:var(--paper);border-radius:12px;border:1px solid var(--line);box-shadow:var(--shadow);min-width:0;overflow:hidden}
+#meshWarnings{margin:0 0 16px;border-left:3px solid var(--amber);font-size:13px}
+#meshWarnings summary{cursor:pointer;padding:12px 16px;color:var(--amber)}
+#warningCount{margin-left:8px;color:var(--ink)}
+.warningHint{color:var(--muted);margin-left:10px}
+.warningBody p{margin:0 18px 8px;color:var(--muted);max-width:90em}
+#warningParts{color:var(--ink)}
+.warningTools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 16px}
+#warningFile{margin-right:auto;color:var(--blue)}
+.warningTable{overflow:auto;max-height:360px}
+.warningTable th{position:sticky;top:0;z-index:1}
+.warningTable td{height:auto;padding-block:9px}
+.warningTable td:nth-child(2){white-space:normal;overflow-wrap:anywhere;min-width:235px}
+.warningTable small{display:block;color:var(--muted);font-size:12px}
+.warningTable button{color:var(--blue)}
 #desk{display:grid;grid-template-columns:minmax(0,1fr) var(--aside);gap:var(--gap)}
 #player{display:flex;flex-direction:column;min-width:0}
 .stage{background:#303842;display:grid;place-items:center;min-height:0}

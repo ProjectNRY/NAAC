@@ -12,7 +12,7 @@ python -I -B NAACSolver.py --protocol 3 <命令>
 
 ### 子命令
 
-- **`check`**：以 JSON 格式输出程序版本、文件协议版本及原生动态库 ABI 版本（0.9.2 使用协议 `3` 与 ABI `4`）。
+- **`check`**：以 JSON 格式输出程序版本、文件协议版本及原生动态库 ABI 版本（0.9.3 使用协议 `3` 与 ABI `4`）。
 - **`skin-check <采样目录> [--candidate <候选采样目录>]`**：将 CPU 线性蒙皮估算结果与 Blender 实际求值网格进行对照。默认从 F0 推算全部帧；指定 `--candidate` 时，则由原动作各帧推算同帧的候选网格。输出均方根误差与峰值误差（毫米）、未绑定顶点数、形变限制及单帧估算耗时。该命令为只读评估工具。
 - **`inspect <Frame.npz> <Frame.json>`**：读取 F0 及可选的当前姿态，将相交面与近距分组写入 `Frame.json`。必须提供 `positions`、`faces`、`weld`、`regions`、`objects` 与 `triangle_ids`；双帧检查时还须提供 `frame`、`subframe`、`scale`、`bones`、`aliases`、`control_roles`、`parents`、`pose` 与 `basis`。
 - **`analyze <采样目录> [--motion-start 1]`**：针对已完成的采样目录生成 `Recheck/` 复查表格。可选参数包括 `--save-hits`、`--spacing 1.35`、`--threshold 0`、`--workers 6`，无骨架数据时可附加 `--no-priority`。
@@ -30,7 +30,7 @@ python -I -B NAACSolver.py --protocol 3 <命令>
 | `Faces.npy` | `int32 [1, F, 3]`，F0 参考帧的三角面表 |
 | `FaceRanges.npy` | `int64 [T, 2]`，每帧记录 `[字节偏移, 记录数]` |
 | `FaceDeltas.bin` | 按字节偏移读取小端序 `int32` 数据：记录数为正时，每条记录包含 `[面编号, v0, v1, v2]`；为 `0` 时沿用 F0 面表；为 `-1` 时读取完整的 `F × 3` 面表 |
-| `Surface.npz` | `weld [V]`，以及 `regions`、`objects`、`triangle_ids`、`materials [F]` |
+| `Surface.npz` | `weld [V]`，以及 `regions`、`objects`、`triangle_ids`、`materials` 和可选的 F0 求值网格面号 `polygon_ids`，后五项形状均为 `[F]` |
 | `Weights.npz` | `weights [V, B]`、`bones`、`aliases`、`roles`、`control_roles`、`deform`、`parents [B]`、`rest [B, 4, 4]`、`world [4, 4]`、`scale` 与 `skin_limits` |
 | `Pose.npz` | `pose` 与 `basis [T, B, 4, 4]`，分别为骨骼的世界变换矩阵与局部变换矩阵 |
 | `Guidance.npz` | 可选的参考相机投影数据：`matrices [T, 3, 4]` 与 `near [T]` |
