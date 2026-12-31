@@ -1,9 +1,7 @@
 """Timer-driven repair session. Only the main thread may touch Blender RNA."""
-import sys
 import tempfile
 import time
 import traceback
-import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -12,9 +10,10 @@ import numpy as np
 
 from .action_edit import describe,bind,apply,fingerprint,guard_fingers
 from .capture import capture
-from .kinematics import Sample
+from .kinematics import ReferencePose
 from .mmd_surface import find_rig
-from .worker import save,load
+from . import bridge
+from .bridge import save,load
 
 current=None
 last=None
@@ -55,8 +54,53 @@ def start(context,directory,iterations=3,motion_start=1,*,cache_root=None,spacin
     return job
 
 
+
+class SampleExport:
+    exporting = True
+    cancel = False
+
+    def __init__(self, context, folder):
+        self.folder = folder
+        self.project = bpy.data.filepath
+        self.rig = find_rig(context)
+        self.state = dict(done=0, total=context.scene.frame_end+1)
+
+    def guard(self, _frame):
+        if self.cancel:
+            raise RuntimeError("已取消导出")
+
+    def progress(self, done, total):
+        self.state.update(done=done, total=total)
+        _refresh()
+
+    def complete(self, meta):
+        global current, last
+        current = None
+        last = dict(project=self.project, rig=meta.get("rig"), work=str(self.folder),
+                    output=str(self.folder), exported=meta.get("status")=="complete",
+                    error=meta.get("error"), phase="已取消" if self.cancel else "导出采样")
+        _refresh()
+
+
+def export_sample(context, folder):
+    global current
+    if current is not None or context.scene.frame_end < 1:
+        raise ValueError("请先结束当前任务并设置动画帧范围")
+    job = SampleExport(context, folder)
+    current = job
+    try:
+        capture(context, folder, context.scene.frame_end, rig=job.rig, guard=job.guard,
+                progress=job.progress, on_finish=job.complete, check_baseline=False,
+                camera=context.scene.live_nyirusu_naac_camera)
+    except Exception:
+        current = None
+        raise
+
+
 class Session:
     def __init__(self,context,dest,iterations,motion_start,cache_root,spacing,camera,fidelity,visual):
+        self.program=bridge.executable()
+        self.baseline_cache={}
         self.started=time.perf_counter()
         self.scene=context.scene
         self.project=bpy.data.filepath
@@ -80,7 +124,7 @@ class Session:
         dest.mkdir(parents=True,exist_ok=True)
         if cache_root: Path(cache_root).mkdir(parents=True,exist_ok=True)
         self.work=Path(tempfile.mkdtemp(prefix='Collision_',dir=cache_root))
-        self.info=dict(project=self.project,rig=self.rig.name,action=self.orig.name,
+        self.info=dict(protocol=1, prepare_view=True, project=self.project,rig=self.rig.name,action=self.orig.name,
                        slot=self.slot,source_hash=self.hash,iterations=iterations,
                        motion_start=motion_start,end=self.end,output=str(dest),
                        fps=self.scene.render.fps/self.scene.render.fps_base,
@@ -134,6 +178,7 @@ class Session:
         self.capture_active=True
         capture(bpy.context,self.work/str(self.step),self.end,rig=self.rig,guard=self.guard,
                 progress=self.capture_progress,stream=self.begin_stream,
+                program=self.program,baseline_cache=self.baseline_cache,
                 camera=None if self.step else self.camera,on_finish=self.captured)
 
     def publish(self,i,finished=False):
@@ -225,15 +270,7 @@ class Session:
     def spawn(self,report,*,stream=False):
         self.reporting=report
         self.update('整理复核报告' if report else '启动全身复查')
-        python=Path(sys.prefix)/('bin/python.exe' if sys.platform=='win32' else 'bin/python3')
-        if not python.is_file(): raise ValueError('未找到 Blender 随附的 Python')
-        args=[str(python),'-I','-B','-u',str(Path(__file__).with_name('worker.py')),str(self.work)]
-        if report: args.append('report')
-        args.append(str(self.step))
-        if stream: args.append('stream')
-        with (self.work/'Worker.log').open('ab') as output:
-            self.process=subprocess.Popen(args,stdout=output,stderr=subprocess.STDOUT,
-                                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        self.process=bridge.start_job(self.program,self.work,self.step,report=report,stream=stream)
 
     def drop(self,act):
         if act is not None and act!=self.orig and not act.users:
@@ -307,7 +344,7 @@ class Session:
             self.preview.name='CollisionCandidate'
             with np.load(sub/'Edits.npz') as z:
                 edits={k:z[k] for k in z.files}
-            base=Sample(self.work/'0')
+            base=ReferencePose(self.work/'0')
             changes=apply(self.preview,self.info,base,edits)
             guard_fingers(self.rig,self.orig,self.preview,self.slot)
             save(sub/'Keys.json',changes)
@@ -366,7 +403,7 @@ class Session:
                 self.state['before']=load(self.work/'0'/'Metrics.json')
                 self.release_samples()
             save(self.work/'Status.json',self.state)
-            if error: print('[Character Collision]',error)
+            if error: print('[N-MMDAutoAntiClipping]',error)
         finally:
             current=None
             last=self.state.copy()

@@ -1,2 +1,10 @@
 __pycache__/
 *.py[cod]
+/build/
+/dist/
+/private/
+/NAACSolver/
+*.dll
+*.exe
+*.zip
+.venv/

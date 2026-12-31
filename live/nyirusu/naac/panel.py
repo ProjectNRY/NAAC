@@ -3,13 +3,23 @@ from datetime import datetime
 from pathlib import Path
 import bpy
 
-from . import repair
+from . import ADDON_ID, repair
 from .action_edit import bind
-from .mmd_surface import find_rig, rig_choices
-from .worker import load
+from .mmd_surface import CN, find_rig, rig_choices
+from .bridge import load, executable, PROGRAM_NAME
 
 
-class CC_Settings(bpy.types.PropertyGroup):
+class NAAC_Preferences(bpy.types.AddonPreferences):
+    bl_idname = ADDON_ID
+    solver_path: bpy.props.StringProperty(
+        name="求解器", subtype="FILE_PATH",
+        description="选择 NAAC-Solver 或兼容的命令行程序")
+
+    def draw(self, context):
+        self.layout.prop(self, "solver_path")
+
+
+class NAAC_Settings(bpy.types.PropertyGroup):
     iterations: bpy.props.IntProperty(name='迭代轮次',min=1,max=10,default=3,
         description='采用最后完成复查的一轮，可提前结束')
     motion_start: bpy.props.IntProperty(name='统计起帧',min=0,default=1,
@@ -18,12 +28,12 @@ class CC_Settings(bpy.types.PropertyGroup):
         description='每轮用同一份原动作衡量累计骨骼偏转与三维位移。0 仅约束本轮增量')
     visual: bpy.props.FloatProperty(name='投影权重',min=0.,max=3.,default=1.,precision=2,
         description='尽量保留原动作在镜头中的关节与双手相对位置。0 关闭投影引导，始终检查全身')
-    directory: bpy.props.StringProperty(name='报告目录',subtype='DIR_PATH',default='//CharacterCollision',
+    directory: bpy.props.StringProperty(name='报告目录',subtype='DIR_PATH',default='//NAAC',
         description='为每次报告建立单独目录。大文件写入临时目录')
 
 
-class CC_OT_repair(bpy.types.Operator):
-    bl_idname='character_collision.repair'
+class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
+    bl_idname='live_nyirusu_naac.repair'
     bl_label='检测并修复'
     scan_only: bpy.props.BoolProperty(default=False,options={'HIDDEN','SKIP_SAVE'})
 
@@ -34,7 +44,7 @@ class CC_OT_repair(bpy.types.Operator):
         return '逐轮复查全段，显示最后一轮，保留原动作'
 
     def execute(self,context):
-        opts=context.window_manager.character_collision
+        opts=context.window_manager.live_nyirusu_naac
         path=opts.directory
         if not path or (path.startswith('//') and not bpy.data.filepath):
             self.report({'ERROR'},'请指定绝对报告目录，或先保存当前工程')
@@ -43,7 +53,7 @@ class CC_OT_repair(bpy.types.Operator):
         try:
             repair.start(context,output,iterations=0 if self.scan_only else opts.iterations,
                          motion_start=opts.motion_start,
-                         camera=context.scene.character_collision_camera,
+                         camera=context.scene.live_nyirusu_naac_camera,
                          fidelity=opts.fidelity,visual=opts.visual)
         except Exception as err:
             self.report({'ERROR'},str(err))
@@ -51,8 +61,8 @@ class CC_OT_repair(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CC_OT_stop(bpy.types.Operator):
-    bl_idname='character_collision.cancel'
+class LIVE_NYIRUSU_NAAC_OT_stop(bpy.types.Operator):
+    bl_idname='live_nyirusu_naac.cancel'
     bl_label='停止并恢复'
     bl_description='停止后台计算，恢复原动作及播放头'
     def execute(self,context):
@@ -60,8 +70,8 @@ class CC_OT_stop(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CC_OT_show_motion(bpy.types.Operator):
-    bl_idname='character_collision.show_motion'
+class LIVE_NYIRUSU_NAAC_OT_show_motion(bpy.types.Operator):
+    bl_idname='live_nyirusu_naac.show_motion'
     bl_label='查看动作'
     bl_description='切换同一骨架上的原动作与复核副本，保留两个动作数据块'
     preview: bpy.props.BoolProperty(default=True)
@@ -89,8 +99,8 @@ class CC_OT_show_motion(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CC_OT_recover(bpy.types.Operator):
-    bl_idname='character_collision.recover'
+class LIVE_NYIRUSU_NAAC_OT_recover(bpy.types.Operator):
+    bl_idname='live_nyirusu_naac.recover'
     bl_label='从报告重建'
     bl_description='从已复核的 Repair.npz 重新生成动作副本，原动作须与采样时一致'
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
@@ -113,7 +123,27 @@ class CC_OT_recover(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES=(CC_Settings,CC_OT_repair,CC_OT_stop,CC_OT_show_motion,CC_OT_recover)
+class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
+    bl_idname = "live_nyirusu_naac.export_sample"
+    bl_label = "导出采样"
+    bl_description = "仅导出动作网格和骨架数据，供独立求解器读取"
+
+    def execute(self, context):
+        opts = context.window_manager.live_nyirusu_naac
+        if not opts.directory or (opts.directory.startswith("//") and not bpy.data.filepath):
+            self.report({"ERROR"}, "请先保存工程或指定绝对报告目录")
+            return {"CANCELLED"}
+        folder = Path(bpy.path.abspath(opts.directory)) / datetime.now().strftime("Capture_%Y%m%d_%H%M%S_%f")
+        try:
+            repair.export_sample(context, folder)
+        except Exception as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+CLASSES=(NAAC_Preferences,NAAC_Settings,LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
+         LIVE_NYIRUSU_NAAC_OT_export_sample)
 
 
 def _line(layout, title, value, icon='NONE'):
@@ -125,13 +155,17 @@ def _line(layout, title, value, icon='NONE'):
 
 
 def _section(layout,name,title):
-    header,body=layout.panel('CC_'+name,default_closed=True)
+    header,body=layout.panel('live_nyirusu_naac_'+name,default_closed=True)
     header.label(text=title)
     return body
 
 
 def _progress(layout,job):
     state=job.state
+    if getattr(job, "exporting", False):
+        layout.progress(factor=state["done"] / state["total"], type="BAR", text="导出采样")
+        layout.operator("live_nyirusu_naac.cancel", text="停止并恢复", icon="CANCEL")
+        return
     phase=state['phase']
     solving=phase=='联合求解骨骼'
     step=job.step+int(solving)
@@ -159,7 +193,7 @@ def _progress(layout,job):
     row=layout.row()
     row.scale_y=1.25
     row.enabled=not job.cancel
-    row.operator('character_collision.cancel',text='正在停止' if job.cancel else '停止并恢复',icon='CANCEL')
+    row.operator('live_nyirusu_naac.cancel',text='正在停止' if job.cancel else '停止并恢复',icon='CANCEL')
 
 
 def _result(layout,context,rig,state,ready):
@@ -180,6 +214,9 @@ def _result(layout,context,rig,state,ready):
             box.label(text=line,translate=False)
         box.operator('wm.path_open',text='打开日志',icon='FILE_FOLDER').filepath=state['work']
         return
+    if state.get("exported"):
+        box.operator("wm.path_open",text="打开采样目录",icon="FILE_FOLDER").filepath=state["output"]
+        return
     selected=state.get('preview')
     title='检测结果' if state.get('scan_only') else ('已采用第 %d 轮'%state['best'] if selected else '保留原动作')
     seconds=round(state['seconds'])
@@ -193,7 +230,7 @@ def _result(layout,context,rig,state,ready):
         for name,text,preview in ((state['original'],'原动作',False),(selected,'修复版',True)):
             cell=row.row(align=True)
             cell.enabled=name in bpy.data.actions and name!=active
-            cell.operator('character_collision.show_motion',text=text,depress=name==active).preview=preview
+            cell.operator('live_nyirusu_naac.show_motion',text=text,depress=name==active).preview=preview
         if state.get('notice'):
             box.label(text='未自动切换动作',icon='INFO')
     brief=state.get('summary')
@@ -224,10 +261,13 @@ def _single(layout,info):
     if info['frame'] and info.get('baseline_hits'):
         box.label(text=f"F0 相交 {info['baseline_hits']} 对",icon='ERROR')
     if 'patches' in info:
-        from .priority import peaks,title
-        main=peaks(info['patches'])
-        for e in sorted(main.values(),key=lambda item:-item['area'])[:3]:
-            _line(box,title(e).replace(' / ','与'),f"{e['area']*.01:.1f} cm²")
+        main = {}
+        for patch in info["patches"]:
+            pair = patch["a"], patch["b"]
+            if patch["kind"] != "joint":
+                main[pair] = max(main.get(pair, 0.), patch["area"])
+        for pair, area in sorted(main.items(), key=lambda item: -item[1])[:3]:
+            _line(box, "与".join(CN.get(k, k) for k in pair), f"{area*.01:.1f} cm²")
     details=_section(layout,'ContactDetails','单帧明细')
     if details is not None:
         _line(details,info['rig'],f"{info['faces']:,} 面")
@@ -248,7 +288,7 @@ def draw(layout,context,scan=None):
     if repair.current:
         _progress(layout,repair.current)
         return
-    opts=context.window_manager.character_collision
+    opts=context.window_manager.live_nyirusu_naac
     scene=context.scene
     choices=rig_choices(scene)
     try:
@@ -259,7 +299,7 @@ def draw(layout,context,scan=None):
     ready=context.mode=='OBJECT' and not (context.screen and context.screen.is_animation_playing)
     top=layout.column(align=True)
     if len(choices)>1:
-        top.prop(scene,'character_collision_target',text='骨架',icon='ARMATURE_DATA')
+        top.prop(scene,'live_nyirusu_naac_target',text='骨架',icon='ARMATURE_DATA')
     else:
         _line(top,'骨架',rig.name if rig else '未识别','ARMATURE_DATA')
     _line(top,'动作',action.name if action else '未绑定','ACTION')
@@ -268,13 +308,24 @@ def draw(layout,context,scan=None):
     config=layout.column(align=True)
     config.use_property_split=True
     config.prop(opts,'iterations')
-    config.prop(scene,'character_collision_camera',text='参考相机')
-    if not scene.character_collision_camera and opts.visual:
+    config.prop(scene,'live_nyirusu_naac_camera',text='参考相机')
+    if not scene.live_nyirusu_naac_camera and opts.visual:
         row=config.row()
         row.alignment='RIGHT'
         row.label(text='正面视图',icon='ORIENTATION_VIEW')
+    try:
+        executable()
+        configured = True
+    except ValueError as exc:
+        missing = str(exc)
+        configured = False
     reason=''
-    if not ready:
+    if not configured:
+        addon = context.preferences.addons.get(ADDON_ID)
+        if addon:
+            layout.prop(addon.preferences, "solver_path", text="求解器")
+        reason=missing if "权限" in missing else f"请选择 {PROGRAM_NAME}"
+    elif not ready:
         reason='请切到物体模式' if context.mode!='OBJECT' else '请暂停播放'
     elif not rig:
         reason='请选择角色骨架' if choices else '未找到角色骨架'
@@ -290,8 +341,8 @@ def draw(layout,context,scan=None):
     buttons.enabled=not reason
     primary=buttons.row(align=True)
     primary.scale_y=1.45
-    primary.operator('character_collision.repair',icon='PLAY').scan_only=False
-    buttons.operator('character_collision.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
+    primary.operator('live_nyirusu_naac.repair',icon='PLAY').scan_only=False
+    buttons.operator('live_nyirusu_naac.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
     _result(layout,context,rig,repair.last,ready)
     advanced=_section(layout,'Options','高级设置')
     if advanced is not None:
@@ -305,11 +356,14 @@ def draw(layout,context,scan=None):
     tools=_section(layout,'Tools','工具')
     if tools is not None:
         row=tools.row(align=True)
-        row.enabled=ready and bool(rig)
-        row.operator('character_collision.scan_body',text='检查当前帧').current=True
-        row.operator('character_collision.scan_body',text='检查 F0').current=False
+        row.enabled=ready and bool(rig) and configured
+        row.operator('live_nyirusu_naac.scan_body',text='检查当前帧').current=True
+        row.operator('live_nyirusu_naac.scan_body',text='检查 F0').current=False
         row=tools.row()
         row.enabled=ready and bool(action)
-        row.operator('character_collision.recover',icon='RECOVER_LAST')
+        row.operator('live_nyirusu_naac.recover',icon='RECOVER_LAST')
+        row=tools.row()
+        row.enabled=ready and bool(rig) and scene.frame_end>0
+        row.operator('live_nyirusu_naac.export_sample',icon='EXPORT')
         if scan and rig and scan['rig']==rig.name:
             _single(tools,scan)

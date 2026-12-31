@@ -5,7 +5,8 @@ import numpy as np
 from mathutils import Quaternion,Vector,Euler
 from .mmd_surface import _names
 from .kinematics import control,norm,location_delta
-from .motion import SCALES
+
+EDITABLE = {"Shoulder", "Arm", "Fore", "Hand", "Thigh", "Shin", "Foot", "IK"}
 
 
 def channelbag(action,identifier):
@@ -45,7 +46,7 @@ def describe(rig,action,identifier,end):
     bones={}
     for pb in rig.pose.bones:
         role=next((control(n) for n in _names(pb,'mmd_bone') if control(n)),None)
-        if role and role[1:] in SCALES:
+        if role and role[1:] in EDITABLE:
             bones.setdefault(role,[]).append(pb)
     ik=set()
     for pb in rig.pose.bones:
@@ -151,7 +152,7 @@ def apply(action,config,base,edits):
     bag=channelbag(action,config['slot'])
     changes=[]
     for role,vectors in edits.items():
-        if role[:1] not in ('L','R') or role[1:] not in SCALES:
+        if role[:1] not in ('L','R') or role[1:] not in EDITABLE:
             raise ValueError('禁止修改手指或非肢体控制骨 '+role)
         spec=config['controls'][role]
         if base is not None and spec['name']!=str(base.bones[base.tags[role]]):

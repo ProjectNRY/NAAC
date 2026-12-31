@@ -7,11 +7,11 @@ from pathlib import Path
 import numpy as np
 
 from .mmd_surface import BodySurface, seam_ids
-from .contact import Detector
+from . import bridge
 
 
 def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, on_finish=None,
-            camera=None, stream=None):
+            camera=None, stream=None, check_baseline=True, program=None, baseline_cache=None):
     import bpy
     scene, project = context.scene, bpy.data.filepath
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
@@ -49,12 +49,12 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
             scene.frame_set(0)
         obj = BodySurface(context,rig=rig)
         weld = seam_ids(obj.xyz)
-        detector = Detector(obj.faces, weld, obj.regions)
-        baseline = detector.scan(obj.xyz, obj.faces, 0, obj.objects, obj.tri_ids)
-        (out / "Baseline.json").write_text(json.dumps(baseline, ensure_ascii=False, indent=2),
-                                           encoding="utf8")
-        if end and baseline['crossings']:
-            raise RuntimeError(f"F0 存在 {baseline['crossings']} 对相交，请先处理基准网格")
+        baseline = None
+        if check_baseline:
+            baseline = bridge.inspect(obj, weld, program=program, cache=baseline_cache)
+            bridge.save(out / "Baseline.json", baseline)
+            if end and baseline["crossings"]:
+                raise RuntimeError(f"F0 存在 {baseline['crossings']} 对相交，请先处理基准网格")
         meta.update(rig=obj.rig.name, regions=sorted(set(obj.regions)), bone_keys=obj.sources,
                     vertices=len(obj.xyz), triangles=len(obj.faces))
         np.savez(out/'Surface.npz', weld=weld, regions=obj.regions, objects=obj.objects,

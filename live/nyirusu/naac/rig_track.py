@@ -1,6 +1,6 @@
 """Record the same control hierarchy for a one-frame inspection or a motion pass."""
 import numpy as np
-from .kinematics import control, Sample
+from .kinematics import control
 from .mmd_surface import bone_map, _names
 
 
@@ -61,19 +61,3 @@ class RigTrack:
             np.savez(directory/'Prefix.npz',pose=self.pose[:prefix],basis=self.basis[:prefix])
         else:
             np.savez(directory/'Pose.npz',pose=self.pose,basis=self.basis)
-
-    def frame_data(self, xyz, faces, weld):
-        """Create a two-sample in-memory view without writing a capture directory."""
-        data=Sample.__new__(Sample)
-        data.x=np.stack((self.obj.xyz,xyz))
-        data.f=np.stack((self.obj.faces,faces))
-        data.region=self.obj.regions
-        data.weld=weld
-        data.scale=self.obj.scale
-        data.bones=np.array(self.names)
-        data.aliases=np.array(self.aliases)
-        data.parents=self.parents
-        data.pose=self.pose
-        data.basis=self.basis
-        data._map_controls()
-        return data

@@ -1,0 +1,3 @@
+[submodule "NAAC-Solver"]
+	path = NAAC-Solver
+	url = https://github.com/ProjectNRY/NAAC-Solver.git

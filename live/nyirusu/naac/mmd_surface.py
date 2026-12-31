@@ -136,7 +136,7 @@ def find_rig(context,choices=None):
         return choices[0]
     if not choices:
         raise ValueError("未找到 MMD 角色骨架")
-    selected=getattr(scene,'character_collision_target',None)
+    selected=getattr(scene,'live_nyirusu_naac_target',None)
     if selected not in choices:
         raise ValueError("多个角色，请在面板选择骨架")
     return selected

@@ -6,9 +6,8 @@ import numpy as np
 import bpy
 import gpu
 from mathutils import Matrix
-from .kinematics import Sample
-from .playback import camera,Projection,Writer
-from .worker import save
+from .playback import MeshFrames,Projection,Writer
+from .bridge import load,save
 
 
 def _viewport():
@@ -29,8 +28,8 @@ class Workbench:
     def __init__(self,folder,best,check,progress,done):
         self.started=time.perf_counter()
         self.root=Path(folder)
-        self.data=[Sample(self.root/str(k)) for k in (0,best)]
-        self.cam=camera(*self.data)
+        self.data=[MeshFrames(self.root/str(k)) for k in (0,best)]
+        self.cam=load(self.root/'View.json')
         self.proj=Projection(self.cam)
         self.w,self.h=self.proj.w,self.proj.h
         self.scene=bpy.context.scene
