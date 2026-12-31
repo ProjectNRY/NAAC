@@ -16,7 +16,9 @@ NAAC is a Blender add-on for automatically detecting and repairing body clipping
 >
 > Designed as an automated pre-pass before cloth simulation, NAAC operates only on the bare body mesh of MMD character models by default, ignoring existing clothing.
 
-<video src="./demo/01.mp4" controls width="100%"></video>
+
+https://github.com/user-attachments/assets/57c088b5-9679-4872-bb88-3706d181d7bd
+
 [Watch Demo Video](./demo/01.mp4)
 
 <details>

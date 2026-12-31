@@ -16,7 +16,8 @@ NAAC 是用于自动检测与修复 MMD 角色身体穿模的 Blender 插件。
 >
 > NAAC被设计用来作为布料解算的前置自动避让，所以默认只对MMD人物模型裸模进行计算，原先的衣物会被忽略。
 
-<video src="./demo/01.mp4" controls width="100%"></video>
+https://github.com/user-attachments/assets/57c088b5-9679-4872-bb88-3706d181d7bd
+
 [观看演示视频](./demo/01.mp4)
 
 <details>
