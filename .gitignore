@@ -3,8 +3,8 @@ __pycache__/
 /build/
 /dist/
 /private/
-/NAACSolver/
 *.dll
+*.so
 *.exe
 *.zip
 .venv/

@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// C++17. Double precision, millimetres. Rebuild the spatial hierarchy from the evaluated mesh each sample.
+#include <algorithm>
+#include <cmath>
+#include <vector>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <limits>
+using namespace std;
+struct V {
+    double x,y,z;
+    double at(int i) const {return i==0?x:i==1?y:z;}
+    V operator+(V b)const{return {x+b.x,y+b.y,z+b.z};}
+    V operator-(V b)const{return {x-b.x,y-b.y,z-b.z};}
+    V operator*(double b)const{return {x*b,y*b,z*b};}
+    double dot(V b)const{return x*b.x+y*b.y+z*b.z;}
+    V cross(V b)const{return {y*b.z-z*b.y,z*b.x-x*b.z,x*b.y-y*b.x};}
+    double len2()const{return dot(*this);}
+    V unit()const{return (*this)*(1./sqrt(max(len2(),1e-30)));}
+};
+V low(V a,V b){return {min(a.x,b.x),min(a.y,b.y),min(a.z,b.z)};}
+V high(V a,V b){return {max(a.x,b.x),max(a.y,b.y),max(a.z,b.z)};}
+struct Box{
+    V l={1e20,1e20,1e20},h={-1e20,-1e20,-1e20};
+    void add(V p){l=low(l,p);h=high(h,p);}
+    void add(const Box& b){l=low(l,b.l);h=high(h,b.h);}
+    double gap2(const Box& b)const{
+        V a=high(high(l-b.h,b.l-h),V{0,0,0});
+        return a.len2();
+    }
+};
+struct Face {int32_t i[3];};
+struct Tri{
+    V p[3],n;
+    int weld[3];
+    Box box;
+    V center()const{return (p[0]+p[1]+p[2])*(1./3);}
+};
+struct Result{
+    double d=1e50;V a{},b{};
+    void update(V x,V y){
+        double k=(x-y).len2();if(k<d){d=k;a=x;b=y;}
+    }
+};
+inline double sat(double x){return max(0.,min(1.,x));}
+inline void point_face(V p,const Tri& t,bool flip,Result& r){
+    V q=p-t.n*((p-t.p[0]).dot(t.n));
+    for(int j=0;j<3;j++)
+        if((t.p[(j+1)%3]-t.p[j]).cross(q-t.p[j]).dot(t.n)<-1e-10)return;
+    if(flip)r.update(q,p);else r.update(p,q);
+}
+inline void edge_edge(V p,V q,V u,V v,Result& r){
+    V a=q-p,b=v-u,c=p-u;
+    double aa=a.len2(),bb=b.len2(),ab=a.dot(b),bc=b.dot(c),ac=a.dot(c),s=0,t=0;
+    if(aa<1e-24)t=bb>1e-24?sat(bc/bb):0;
+    else if(bb<1e-24)s=sat(-ac/aa);
+    else{
+        double k=aa*bb-ab*ab;
+        s=k>1e-15*aa*bb?sat((ab*bc-ac*bb)/k):0;
+        t=(ab*s+bc)/bb;
+        if(t<0){t=0;s=sat(-ac/aa);}
+        else if(t>1){t=1;s=sat((ab-ac)/aa);}
+    }
+    r.update(p+a*s,u+b*t);
+}
+// Intersect each triangle with the other's plane. Positive overlap of both open straddles is a true crossing.
+struct Cut{double lo=1e50,hi=-1e50;V v{};
+ void insert(V x,V e){double w=x.dot(e);lo=min(lo,w);hi=max(hi,w);v=x;}
+};
+inline bool plane_cut(const Tri& a,const Tri& b,V e,Cut& out){
+    double u[3];for(int k=0;k<3;++k)u[k]=(a.p[k]-b.p[0]).dot(b.n);
+    if(min(u[0],min(u[1],u[2]))>=-1e-8||max(u[0],max(u[1],u[2]))<=1e-8)return false;
+    for(int k=0;k<3;k++){
+        int j=(k+1)%3;
+        if(u[k]*u[j]<0)out.insert(a.p[k]+(a.p[j]-a.p[k])*(u[k]/(u[k]-u[j])),e);
+        else if(u[k]==0)out.insert(a.p[k],e);
+    }
+    return true;
+}
+inline double crossing(const Tri& a,const Tri& b,Result& r){
+    auto e=a.n.cross(b.n);if(e.len2()<1e-24)return 0;
+    e=e.unit();Cut A,B;
+    if(!plane_cut(a,b,e,A)||!plane_cut(b,a,e,B))return 0;
+    double l=max(A.lo,B.lo),h=min(A.hi,B.hi);
+    if(h<=l+1e-7)return 0;
+    r.a=r.b=A.v+e*(.5*(l+h)-A.v.dot(e));r.d=0;return h-l;
+}
+struct Node{int a=-1,b=-1,i=0,j=0;Box box;};
+struct Record {
+    int32_t i,j;
+    double distance,length;
+    float pointA[3],pointB[3],normalA[3],normalB[3];
+};
+static_assert(sizeof(Record)==72,"layout");
+struct Tree{
+    vector<Tri> tris;
+    vector<int> perm;
+    vector<Node> tree;
+    vector<Record> out;
+    const int *ind,*edges,*part;
+    const uint8_t* policy;
+    int regions,capacity;
+    double radius2;
+    int total=0;
+    int build(int lo,int hi){
+        int id=(int)tree.size();
+        tree.emplace_back();
+        tree[id].i=lo;tree[id].j=hi;
+        for(int k=lo;k<hi;k++)tree[id].box.add(tris[perm[k]].box);
+        if(hi-lo<=5)return id;
+        V s=tree[id].box.h-tree[id].box.l;
+        int ax=s.x>=s.y&&s.x>=s.z?0:(s.y>=s.z?1:2);
+        int mid=(lo+hi)/2;
+        nth_element(perm.begin()+lo,perm.begin()+mid,perm.begin()+hi,[&](int i,int j){return tris[i].center().at(ax)<tris[j].center().at(ax);});
+        int left=build(lo,mid),right=build(mid,hi);tree[id].a=left;tree[id].b=right;return id;
+    }
+    bool nearby(const Tri& a,const Tri& b)const{
+        for(int v:a.weld){
+            for(int j=ind[v];j<ind[v+1];j++){
+                int w=edges[j];if(w==b.weld[0]||w==b.weld[1]||w==b.weld[2])return true;
+            }
+        }
+        return false;
+    }
+    void check(int i,int j){
+        if(i>j)swap(i,j);
+        const Tri &a=tris[i],&b=tris[j];
+        int mode=policy[part[i]*regions+part[j]];
+        if(!mode || a.n.len2()<.99 || b.n.len2()<.99)return;
+        double box=a.box.gap2(b.box);if(box>radius2)return;
+        const double ns=a.n.dot(b.n);
+        Result hit;
+        double len=box==0?crossing(a,b,hit):0;
+        if(!len){
+            // A shared corner does not rule out an interior crossing.
+            for(int u:a.weld)for(int v:b.weld)if(u==v)return;
+            // For local sheet neighbours, an ordinary mesh step is not a clearance.
+            if(mode==3||nearby(a,b))return;
+            if(mode==2 && ns>.5)return;
+            for(int k=0;k<3;k++){
+                point_face(a.p[k],b,false,hit);point_face(b.p[k],a,true,hit);
+                for(int h=0;h<3;h++)
+                    edge_edge(a.p[k],a.p[(k+1)%3],b.p[h],b.p[(h+1)%3],hit);
+            }
+            if(hit.d>radius2)return;
+        }
+        if(!len && mode==2 && hit.d>1e-15){
+            V dir=(hit.b-hit.a).unit();
+            if(dir.dot(a.n)<.05 || dir.dot(b.n)>-.05)return;
+        }
+        ++total;
+        if(total<=capacity){
+            Record rec{};
+            rec.i=i;rec.j=j;rec.distance=sqrt(hit.d);rec.length=len;
+            for(int k=0;k<3;++k){
+                rec.pointA[k]=(float)hit.a.at(k);rec.pointB[k]=(float)hit.b.at(k);
+                rec.normalA[k]=(float)a.n.at(k);rec.normalB[k]=(float)b.n.at(k);
+            }
+            out.push_back(rec);
+        }
+    }
+    void visit(int i,int j){
+        const Node& a=tree[i];const Node& b=tree[j];
+        if(a.box.gap2(b.box)>radius2)return;
+        if(a.a<0 && b.a<0){
+            for(int k=a.i;k<a.j;k++)
+                for(int l=i==j?k+1:b.i;l<b.j;l++)check(perm[k],perm[l]);
+        }else if(i==j){
+            visit(a.a,a.a);visit(a.a,a.b);visit(a.b,a.b);
+        }else if(a.a>=0 && (b.a<0||a.j-a.i>=b.j-b.i)){
+            visit(a.a,j);visit(a.b,j);
+        }else{
+            visit(i,b.a);visit(i,b.b);
+        }
+    }
+    void run(int count,const double* xyz,const Face* faces,const int* weld){
+        perm.resize(count);iota(perm.begin(),perm.end(),0);
+        tris.resize(count);tree.reserve(count);
+        for(int k=0;k<count;k++){
+            Tri& t=tris[k];
+            for(int j=0;j<3;j++){
+                int v=faces[k].i[j],p=3*v;
+                t.weld[j]=weld[v];
+                t.p[j]=V{xyz[p],xyz[p+1],xyz[p+2]};t.box.add(t.p[j]);
+            }
+            t.n=(t.p[1]-t.p[0]).cross(t.p[2]-t.p[0]).unit();
+        }
+        build(0,count);visit(0,0);
+    }
+};
+
+#ifdef _WIN32
+#define API extern "C" __declspec(dllexport)
+#else
+#define API extern "C" __attribute__((visibility("default")))
+#endif
+API int cc_version(){return 2;}
+API int cc_pairs(
+    int nv,int nf,int ne,int nr,double radius,const double* xyz,const Face* faces,
+    const int* weld,const int* ind,const int* edges,const int* part,const uint8_t* policy,
+    Record* rec,int capacity){
+    if(nv<=0 || nv>100000000 || nf<=0 || nf>100000000 || nr<=0 || nr>4096 ||
+       ne<0 || capacity<=0 || !isfinite(radius)||radius<=0 || !xyz || !faces ||
+       !weld || !ind || !part || !policy || !rec || (!edges&&ne))return -1;
+    try {
+        if(ind[0]!=0 || ind[nv]!=ne)return -2;
+        for(int v=0;v<nv;v++){
+            if(weld[v]<0||weld[v]>=nv || ind[v]<0 || ind[v+1]<ind[v] || ind[v+1]>ne)return -2;
+            for(int j=0;j<3;j++)if(!isfinite(xyz[3*v+j]))return -3;
+        }
+        for(int i=0;i<ne;i++)if(edges[i]<0||edges[i]>=nv)return -2;
+        for(int i=0;i<nf;i++){
+            if(part[i]<0||part[i]>=nr)return -2;
+            for(int j=0;j<3;j++)if(faces[i].i[j]<0||faces[i].i[j]>=nv)return -2;
+        }
+        Tree t;t.ind=ind;t.edges=edges;t.part=part;t.policy=policy;t.regions=nr;t.capacity=capacity;
+        t.radius2=radius*radius;
+        t.run(nf,xyz,faces,weld);
+        if(t.total<=capacity)copy(t.out.begin(),t.out.end(),rec);
+        return t.total;
+    }catch(...){return -4;}
+}

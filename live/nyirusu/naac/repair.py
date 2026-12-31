@@ -12,8 +12,7 @@ from .action_edit import describe,bind,apply,fingerprint,guard_fingers
 from .capture import capture
 from .kinematics import ReferencePose
 from .mmd_surface import find_rig
-from . import bridge
-from .bridge import save,load
+from .jobs import load, python_path, save, start_job
 
 current=None
 last=None
@@ -99,7 +98,7 @@ def export_sample(context, folder):
 
 class Session:
     def __init__(self,context,dest,iterations,motion_start,cache_root,spacing,camera,fidelity,visual):
-        self.program=bridge.executable()
+        python_path()
         self.baseline_cache={}
         self.started=time.perf_counter()
         self.scene=context.scene
@@ -124,7 +123,7 @@ class Session:
         dest.mkdir(parents=True,exist_ok=True)
         if cache_root: Path(cache_root).mkdir(parents=True,exist_ok=True)
         self.work=Path(tempfile.mkdtemp(prefix='Collision_',dir=cache_root))
-        self.info=dict(protocol=1, prepare_view=True, project=self.project,rig=self.rig.name,action=self.orig.name,
+        self.info=dict(project=self.project,rig=self.rig.name,action=self.orig.name,
                        slot=self.slot,source_hash=self.hash,iterations=iterations,
                        motion_start=motion_start,end=self.end,output=str(dest),
                        fps=self.scene.render.fps/self.scene.render.fps_base,
@@ -178,7 +177,7 @@ class Session:
         self.capture_active=True
         capture(bpy.context,self.work/str(self.step),self.end,rig=self.rig,guard=self.guard,
                 progress=self.capture_progress,stream=self.begin_stream,
-                program=self.program,baseline_cache=self.baseline_cache,
+                baseline_cache=self.baseline_cache,
                 camera=None if self.step else self.camera,on_finish=self.captured)
 
     def publish(self,i,finished=False):
@@ -270,7 +269,7 @@ class Session:
     def spawn(self,report,*,stream=False):
         self.reporting=report
         self.update('整理复核报告' if report else '启动全身复查')
-        self.process=bridge.start_job(self.program,self.work,self.step,report=report,stream=stream)
+        self.process=start_job(self.work,self.step,report=report,stream=stream)
 
     def drop(self,act):
         if act is not None and act!=self.orig and not act.users:

@@ -1,8 +1,13 @@
-"""Build the standalone Blender add-on ZIP with Python's standard library."""
+"""Compile NAAC and assemble a complete, rebuildable Blender add-on ZIP."""
 import argparse
 import ast
 from hashlib import sha256
+import os
 from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -12,6 +17,50 @@ MODULE = "live.nyirusu.naac"
 ADDON = MODULE.replace(".", "_")
 PACKAGE = ROOT.joinpath(*MODULE.split("."))
 DIST = ROOT / "dist"
+PLATFORMS = {"win32": ("windows-x64", "NAAC.dll"), "linux": ("linux-x64", "NAAC.so")}
+
+
+def cmake_path():
+    found = shutil.which("cmake")
+    if found:
+        return found
+    if sys.platform == "win32":
+        vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+        if vswhere.is_file():
+            paths = subprocess.check_output([
+                vswhere, "-latest", "-products", "*", "-utf8", "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "Microsoft.VisualStudio.Component.VC.CMake.Project", "-find",
+                "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
+            ], encoding="utf-8").splitlines()
+            if paths:
+                return paths[0]
+    raise SystemExit("Install CMake 3.21+ and a C++17 compiler.")
+
+
+def compile_library(target, stage):
+    cmake = cmake_path()
+    build = ROOT / "build" / target
+    configure = [cmake, "-S", ROOT, "-B", build]
+    if sys.platform == "win32":
+        configure += ["-A", "x64"]
+    else:
+        configure.append("-DCMAKE_BUILD_TYPE=Release")
+    subprocess.run(configure, check=True)
+    subprocess.run([cmake, "--build", build, "--config", "Release", "--parallel"], check=True)
+    subprocess.run([cmake, "--install", build, "--config", "Release", "--prefix", stage], check=True)
+
+
+def sources():
+    # Preserve the build tree inside the installed directory. Only public
+    # source files and runtime assets are eligible, never local build outputs.
+    paths = [ROOT / name for name in (
+        "LICENSE", "NOTICE", "README.md", "CMakeLists.txt", "tools/build.py",
+        "tools/blender_entry.py", "docs/Usage.md", "docs/Reference.md")]
+    paths += sorted((ROOT / "native").glob("*.cpp"))
+    paths += sorted(PACKAGE.glob("*.py"))
+    paths += [PACKAGE / name for name in ("review.html", "review.css", "review.js", "video_export.js")]
+    return [(path, path.relative_to(ROOT).as_posix()) for path in paths]
 
 
 def metadata():
@@ -28,17 +77,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", help="Require the release tag to match bl_info")
     args = parser.parse_args()
+    if sys.platform not in PLATFORMS or platform.machine().lower() not in ("amd64", "x86_64"):
+        parser.error("Build natively on Windows x64 or Linux x86_64.")
+    target, library = PLATFORMS[sys.platform]
     info = metadata()
     version = ".".join(map(str, info["version"]))
     if args.tag and args.tag != "v" + version:
         parser.error(f"Expected v{version}, got {args.tag}")
     DIST.mkdir(exist_ok=True)
-    output = DIST / f"{info['name']}-{version}.zip"
-    files = [(path, path.name) for path in (ROOT / "LICENSE", ROOT / "NOTICE", ROOT / "docs/Usage.md")]
-    files += [(path, path.relative_to(ROOT).as_posix()) for path in sorted(PACKAGE.glob("*.py"))]
+    output = DIST / f"{info['name']}-{version}-{target}.zip"
     loader = (ROOT / "tools/blender_entry.py").read_text(encoding="utf-8")
     loader += f"\n\nbl_info = {info!r}\n\n"
     with tempfile.TemporaryDirectory(dir=DIST) as temp:
+        stage = Path(temp) / "native"
+        compile_library(target, stage)
+        files = sources()
+        files.append((stage / library, (PACKAGE / library).relative_to(ROOT).as_posix()))
         pending = Path(temp) / output.name
         with zipfile.ZipFile(pending, "w") as archive:
             # The explicit directory entry lets Blender replace the full previous package.

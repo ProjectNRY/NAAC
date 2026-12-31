@@ -3,16 +3,15 @@ ProjectNRY/N-MMDAutoAntiClipping
 Python module live.nyirusu.naac
 Copyright (c) 2026 CyanFalse (ProjectNRY)
 
-The Blender add-on is distributed under the GNU General Public License
-version 3 or, at your option, any later version. See LICENSE.
+The Blender add-on, its native solver and the report code are distributed
+under the GNU General Public License version 3 or, at your option, any
+later version. See LICENSE.
 
 Under GPLv3 section 7(b), retain the above project, repository and author
 attribution in the material or the appropriate legal notices of works
-containing it. No display in rendered output is required by this notice.
+containing it. Under section 7(c), do not misrepresent the origin of the
+material or present a modified version as the original.
 
-Copyright holders retain their independent rights to license their own
-contributions separately. This does not alter any recipient's GPL rights
-or grant exceptions for code owned by others.
-
-NAAC-Solver is a separate program with its own terms. This notice grants
-no rights to that program. Its terms do not restrict the GPL add-on.
+Credit in artwork, motion data or renders made using the add-on is welcome
+and entirely voluntary. This notice does not restrict commercial use or
+redistribution under the GPL.

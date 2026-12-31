@@ -3,20 +3,10 @@ from datetime import datetime
 from pathlib import Path
 import bpy
 
-from . import ADDON_ID, repair
+from . import repair
 from .action_edit import bind
 from .mmd_surface import CN, find_rig, rig_choices
-from .bridge import load, executable, PROGRAM_NAME
-
-
-class NAAC_Preferences(bpy.types.AddonPreferences):
-    bl_idname = ADDON_ID
-    solver_path: bpy.props.StringProperty(
-        name="求解器", subtype="FILE_PATH",
-        description="选择 NAAC-Solver 或兼容的命令行程序")
-
-    def draw(self, context):
-        self.layout.prop(self, "solver_path")
+from .jobs import load
 
 
 class NAAC_Settings(bpy.types.PropertyGroup):
@@ -126,7 +116,7 @@ class LIVE_NYIRUSU_NAAC_OT_recover(bpy.types.Operator):
 class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
     bl_idname = "live_nyirusu_naac.export_sample"
     bl_label = "导出采样"
-    bl_description = "仅导出动作网格和骨架数据，供独立求解器读取"
+    bl_description = "保存动作网格和骨架数据，供离线复查"
 
     def execute(self, context):
         opts = context.window_manager.live_nyirusu_naac
@@ -142,7 +132,7 @@ class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES=(NAAC_Preferences,NAAC_Settings,LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
+CLASSES=(NAAC_Settings,LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
          LIVE_NYIRUSU_NAAC_OT_export_sample)
 
 
@@ -313,19 +303,8 @@ def draw(layout,context,scan=None):
         row=config.row()
         row.alignment='RIGHT'
         row.label(text='正面视图',icon='ORIENTATION_VIEW')
-    try:
-        executable()
-        configured = True
-    except ValueError as exc:
-        missing = str(exc)
-        configured = False
     reason=''
-    if not configured:
-        addon = context.preferences.addons.get(ADDON_ID)
-        if addon:
-            layout.prop(addon.preferences, "solver_path", text="求解器")
-        reason=missing if "权限" in missing else f"请选择 {PROGRAM_NAME}"
-    elif not ready:
+    if not ready:
         reason='请切到物体模式' if context.mode!='OBJECT' else '请暂停播放'
     elif not rig:
         reason='请选择角色骨架' if choices else '未找到角色骨架'
@@ -356,7 +335,7 @@ def draw(layout,context,scan=None):
     tools=_section(layout,'Tools','工具')
     if tools is not None:
         row=tools.row(align=True)
-        row.enabled=ready and bool(rig) and configured
+        row.enabled=ready and bool(rig)
         row.operator('live_nyirusu_naac.scan_body',text='检查当前帧').current=True
         row.operator('live_nyirusu_naac.scan_body',text='检查 F0').current=False
         row=tools.row()

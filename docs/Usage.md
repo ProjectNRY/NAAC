@@ -2,14 +2,9 @@
 
 在 Blender 的 3D 视图按 N，打开 **N-MMDAutoAntiClipping**。切到物体模式并暂停播放。场景里有多个可识别的 MMD 角色时，先在「骨架」选择这次要处理的角色。单人场景自动选择。目标由上下半身变形骨识别，表情辅助骨架不会被当作第二个角色。
 
-## 求解器
+## 安装包
 
-在插件偏好设置中选择独立解压的 `NAAC-Solver.exe`（Windows）或 `NAAC-Solver`（Linux）。选择文件后如需长期保留设置，请保存 Blender 偏好设置。留空时依次查找随附程序、环境变量 `NAAC_SOLVER` 指定的绝对路径和平台默认目录。
-
-- Windows 默认位置为 `%LOCALAPPDATA%/ProjectNRY/NAAC-Solver/NAAC-Solver.exe`。
-- Linux 默认位置为 `~/.local/opt/NAAC-Solver/NAAC-Solver` 或 `/opt/NAAC-Solver/NAAC-Solver`。请保留执行权限。
-
-没有求解器时仍可从报告重建或导出动作采样。用 NAAC-Solver 生成并对外分享作品时，可直接复制结果目录 `Credits.txt` 中的署名到片尾或作品说明中。
+选择对应平台的完整 ZIP。Windows 包内含 `NAAC.dll`，Linux 包内含 `NAAC.so`。插件使用 Blender 自带的 Python 和 NumPy，直接加载包内动态库。Windows 上若旧版 DLL 正在使用，请重启 Blender 后再更新。
 
 ## 启动与回看
 
