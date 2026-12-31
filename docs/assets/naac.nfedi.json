@@ -1,0 +1,98 @@
+{
+  "format": "nfedi",
+  "version": 1,
+  "name": "naac",
+  "viewBox": 24,
+  "size": 512,
+  "stroke": 1.75,
+  "background": null,
+  "palette": {
+    "ink": "#111111",
+    "accent": "#2563eb",
+    "control": "#9ca3af",
+    "muted": "#d1d5db",
+    "line": "#e5e7eb"
+  },
+  "animation": {
+    "mode": "sequence",
+    "duration": 2400,
+    "fps": 24,
+    "axes": false,
+    "machine": true,
+    "hold": 1200
+  },
+  "machine": {
+    "circle": 0.04,
+    "arm": 0.04,
+    "tip": 1.1,
+    "opacity": 0.6
+  },
+  "layers": [
+    {
+      "id": "s1",
+      "z": 0,
+      "role": "open",
+      "fit": 8,
+      "terms": 8,
+      "center": [6.3304, 12],
+      "c": [
+        [1, 3.3301, -1.5708],
+        [2, 0.9825, -3.1416],
+        [3, 0.1878, 1.5708],
+        [4, 0.0267, 0]
+      ],
+      "color": "#141414"
+    },
+    {
+      "id": "s2",
+      "z": 1,
+      "role": "open",
+      "fit": 8,
+      "terms": 8,
+      "center": [10.5704, 12],
+      "c": [
+        [1, 3.6291, -1.5708],
+        [2, 0.6804, -3.1416],
+        [3, 0.084, 1.5708],
+        [4, 0.0079, 0]
+      ],
+      "color": "#3479b2"
+    },
+    {
+      "id": "s3",
+      "z": 2,
+      "role": "open",
+      "fit": 2,
+      "terms": 2,
+      "center": [17.35, 12],
+      "c": [
+        [1, 1.1, 3.1416]
+      ],
+      "color": "#3479b2"
+    },
+    {
+      "id": "s4",
+      "z": 3,
+      "role": "open",
+      "fit": 2,
+      "terms": 2,
+      "center": [18.55, 10.9],
+      "c": [
+        [1, 0.7433, -2.3086]
+      ],
+      "color": "#3479b2"
+    },
+    {
+      "id": "s5",
+      "z": 4,
+      "role": "open",
+      "fit": 2,
+      "terms": 2,
+      "center": [18.55, 13.1],
+      "c": [
+        [1, 0.7433, 2.3086]
+      ],
+      "color": "#3479b2"
+    }
+  ]
+}

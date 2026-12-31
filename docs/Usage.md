@@ -1,41 +1,134 @@
-# N-MMDAutoAntiClipping
+# NAAC-Plugin User Guide
 
-在 Blender 的 3D 视图按 N，打开 **N-MMDAutoAntiClipping**。切到物体模式并暂停播放。场景里有多个可识别的 MMD 角色时，先在「骨架」选择这次要处理的角色。单人场景自动选择。目标由上下半身变形骨识别，表情辅助骨架不会被当作第二个角色。
+English | [简体中文](Usage.zh-CN.md)
 
-## 安装包
+NAAC detects and repairs body clipping on MMD (PMX) characters inside Blender 4.4 or newer. This guide covers installation, scene preparation, repair workflows, configuration options, and report review.
 
-选择对应平台的完整 ZIP。Windows 包内含 `NAAC.dll`，Linux 包内含 `NAAC.so`。插件使用 Blender 自带的 Python 和 NumPy，直接加载包内动态库。Windows 上若旧版 DLL 正在使用，请重启 Blender 后再更新。
+> **Note:** The Blender add-on panel and offline report UI currently display Chinese labels. Matching UI labels are shown in parentheses below for easy reference.
 
-## 启动与回看
+## Installation and Upgrading
 
-- **检测并修复** 检查 F0，然后采样到场景结束帧。采用最后完成全段复查的一轮。报告写完后，如果原动作和修复版都没有被编辑，就在原播放头位置显示修复版。原动作保留，可以用「原动作」「修复版」切换。
-- **仅检测** 执行全段检查并导出报告，不修改下一次修复的轮数，也不创建修复版。
-- **停止并恢复** 结束当前任务。在场景和活动动作没有被外部切换时恢复原动作与播放头。
-- **工具** 提供「检查当前帧」「检查 F0」「导出采样」和「从报告重建」。重建时选取 `Repair.npz`，保留同目录的 `Action.json`，并在对应骨架启用和导出时一致的原动作。
-- **打开报告** 在浏览器中打开 `Review.html`。画面和数据已嵌入，下载列表中的动作库与表格保留在同一目录。`Actions.blend` 可以通过 Blender 的「追加」取回动作。
+Each release provides two cross-platform ZIP packages shared by Windows x64 and Linux x86_64:
 
-## 设置
+| Package | Contents |
+| --- | --- |
+| `NAAC-Plugin-0.9.1.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
+| `NAAC-Solver-0.9.1.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
 
-- **迭代轮次** 默认 3，最多 10。没有可继续修复的内容时会提前结束。运行时分别显示采样、复查以及求解进度。采样和复查可以同时进行，求解百分比按内部计算进度估计。
-- **参考相机** 支持透视和正交，留空时按 F0 的解剖方向建立正面视图。相机用于约束动作的视觉关系，回放仍用正面全身视角。
-- **高级设置** 中的「偏离约束」默认 0.35，控制相对原动作的累计偏转与三维位移。「投影权重」默认 1，控制画面中关节和双手相对关系，设为 0 关闭投影引导。「统计起帧」只影响统计分段。每次运行会在「报告目录」中创建独立目录。
+### Installation Steps
 
-## F0 与报告
+1. In Blender 4.4 or newer, install and enable **MMD Tools**.
+2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.1.zip`, and enable the add-on.
+   - With only NAAC-Plugin installed, you can check body scope, export captures, and reconstruct actions from existing reports under **Tools** (`工具`).
+3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.1.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
+4. In either the add-on preferences or the sidebar's **Solver** (`求解器`) field, select `NAACSolver.py`. The solver automatically loads `NAACSolver.dll` on Windows or `NAACSolver.so` on Linux using Blender's bundled Python and NumPy.
 
-采样时按网格自动选择读取方式。纯三角网格在 F0 核对顶点索引、三角面顺序和材质编号后，逐帧批量读取顶点索引和材质编号。其他网格或属性不可用时，使用 Blender 当帧的三角化结果。两种方式都会逐帧检查拓扑和材质，发生变化时停止采样。
+If your installation package already bundles `live_nyirusu_naac/NAACSolver/NAACSolver.py` (for example, a merged package built with `tools/merge.py`), skip steps 3–4 and leave the solver path empty for automatic detection. A manually configured path always takes precedence; clearing it restores automatic lookup.
 
-F0 存在真实交线时会中止全段任务，可从「工具」检查参考姿态。复查时，只有仍落在 F0 对应三角面且间距没有变小的重复近距才会折叠。新的三角面接触、加重和真实相交不会因此折叠。折叠只影响提醒，求解、原始计数和导出的记录仍保留。可在「碰撞明细」中查看重复近距，在 CSV 中按「F0重复近距」筛选。没有逐面依据的旧报告不做追溯判断。
+### Upgrading
 
-空格播放或暂停，方向键逐帧，H 切换红色透视，L 循环片段。地址末尾加 `#F` 和帧号可直接定位。按「新增穿模」筛选可检查修复后新出现的相交。参数在「运行记录」，更详细的统计口径和操作说明在各项旁的信息按钮中。
+Before upgrading, stop or finish any active job, close and restart Blender, and then replace both the plugin and the solver with matching versions.
 
-「碰撞明细」默认只看最终版待复核的穿模和危险近距。可切换到原动作或任一轮的实测结果。勾选「只看待复核」时，同部位连续同级风险合为一段，取穿模面积最大或间距最小的帧。输入帧号可查单帧。逐帧表的「尝试轮次」记录求解器何时尝试处理该部位，实际是否仍有风险取决于复查结果。
+## Quick Start and Workflow
 
-「动作偏移」逐帧比较原动作与最终版，默认筛选最大关节位移 ≥ 5 cm 或最大骨骼转角 ≥ 30° 的帧，并合并连续命中的帧。每段按所选指标的峰值定位回放。取消「合并连续帧」可逐帧查看。两个阈值都可修改和单独关闭，点「重置」恢复默认阈值并重新勾选合并。点行内信息按钮查看每个关节和控制骨的数值。回放里的动作偏移片段沿用这组阈值。筛选不改变动作或求解参数。
+### Scene Preparation
 
-「导出视频」用浏览器在本机按原帧率导出原动作与最终版的对比。可选全片、当前片段或自定起止帧，首尾帧都包含。红色透视默认沿用回放开关，版本和帧号可关闭。支持 H.264 编码时默认生成 MP4，也可选 WebM。仅检测时没有对比视频。
+1. Open a PMX character imported with MMD Tools that retains original Japanese bone names. NAAC identifies characters via the MMD Tools bone properties `上半身` (upper body) and `下半身` (lower body); Blender's bone display names may differ.
+2. Place the neutral reference pose at **frame 0 (F0)** and ensure an editable active action slot is bound to the armature.
+3. Switch to **Object Mode** and pause timeline playback.
+4. Press `N` in the 3D Viewport to open the **NAAC-Plugin** sidebar. If multiple characters exist in the scene, select the target **Armature** (`骨架`), and set the **Report Directory** (`报告目录`).
 
-真实皮肤相交与未相交但不足 2 mm 的接触分别统计。2–5 mm 作为观察区。局部关节、分区内部与接缝分开列出。每次求解以最新求值姿态为起点，并保留原动作作为累计偏移及投影关系的参照。使用同一帧中角色的腕距、手部尺度与骨长计算约束。手指局部曲线和手柄由存档前检查保护。屈肘补偿只考虑原动作展示过的屈伸范围，超出常规偏转预算的帧可在 `Elbows.csv` 复查。
+### Repair Range (`修正范围`)
 
-已经分开的跨部位接触会约束后续修正。只有一个末端 IK 可用时，如果继续修正同一条链上的关节折叠会动到已分开的部位，插件暂缓该项，并在 `Deferred.csv` 列出涉及的轮次与部位。修改后的姿势仍要全段复查。
+The **Task Settings** (`任务配置`) section is expanded by default:
 
-如需更少的迭代，切回原动作，调低「迭代轮次」后重新运行。投影目标参与求解和交叉绕行方向的选择。逐帧投影误差见 `Projection.csv`，绑定镜头时以像素计，未绑定时以正面投影毫米计。双腕与双手相对误差是左右连线向量相对原动作的变化量，能反映左右次序变化。面积是两侧较大连通片的估计值。整数帧复查不覆盖子帧、衣物厚度和布料模拟。
+- **Full Action** (`完整动作`): Repairs frames from F1 through the scene end frame while protecting F0.
+- **Custom Range** (`自定义区间`): Repairs only the specified inclusive integer frame span (`起始帧` to `结束帧`). For example, entering `620` and `621` repairs only those two frames; entering `620` in both fields repairs only F620. The start frame must be at least 1, and the end frame must lie between the start frame and the scene end frame. You do not need to modify the scene timeline range.
+
+When **Task Settings** is collapsed, the active armature, action, and effective range remain visible at the top of the panel.
+
+Every pass still performs full-body verification from F0 through the scene end frame:
+
+- When using a custom range, primary panel and report summaries cover only the selected range. Contacts on other frames remain available under **Contact Details → Outside Repair Range** (`碰撞明细 → 修正范围外`) and are marked **Review Only** (`仅复查`).
+- **Statistics Start Frame** (`统计起帧`) under **Advanced Settings** (`高级设置`) controls whole-motion statistical summaries independently; placing it after the custom range does not prevent repairing the selected range.
+- F0 and all frames outside the selected range are strictly protected. If keyframe insertion or Bézier handle coupling alters any keyframe or integer-frame pose outside the selected range, the job halts and reports the affected channels or frames.
+
+### Temporary Sampling Scene
+
+Sampling runs inside a temporary duplicate scene in the foreground window so your original scene remains untouched; you do not need to save your project beforehand. When the job completes or stops, Blender returns to your original scene and removes temporary datablocks.
+
+Saving the project, loading another `.blend` file, or disabling the add-on terminates an active job and cleans up the staging copy. Do not switch scenes or edit the temporary copy while sampling is in progress.
+
+## Main Actions and Tools
+
+- **Detect & Repair** (`检测并修复`): Checks F0, then iteratively samples, reviews, and repairs through the scene end frame. The final pass that completes full-range verification is adopted. Afterward, use **Original** (`原动作`) and **Repaired** (`修复版`) to toggle between actions; if auto-apply was unchecked, click **Apply Repaired** (`应用修复版`) first.
+- **Scan Only** (`仅检测`): Runs full-range collision detection and exports a report without altering the configured iteration count for future repairs or creating a repaired action.
+- **Stop & Restore** (`停止并恢复`): Cancels the running job. If neither the scene nor the active action was externally changed, Blender restores the original action and playhead position.
+- **Tools** (`工具`):
+  - **Check Body Scope** (`检查主体范围`): Locally verifies the armature, anatomical regions, and body mesh size without invoking the solver.
+  - **Inspect Current Frame** (`检查当前帧`) / **Inspect F0** (`检查 F0`): Runs a single-frame collision check without modifying the model or action.
+  - **Export Sample** (`导出采样`): Evaluates and exports mesh/skeleton capture data for standalone solver analysis without running collision checks.
+  - **Rebuild from Report** (`从报告重建`): Reconstructs a repaired action copy from a verified `Repair.npz`. Keep `Action.json` in the same folder and ensure the matching original action is active on the target armature.
+- **Open Report** (`打开报告`): Opens `Review.html` in your default browser. Playback frames and analysis data are embedded in the page, while downloadable files such as `Actions.blend` (importable in Blender via **File → Append**) and CSV tables remain in the same folder.
+
+## Settings and Advanced Options
+
+### Core Settings
+
+- **Disable Rigid Body World During Solving** (`解算时禁用刚体世界`, default: on): Temporarily disables rigid-body physics inside the sampling duplicate without clearing original caches. Turn this off if the character's body relies on rigid-body simulation.
+- **Mute Other Meshes During Solving** (`解算时静音其它网格`, default: on): Keeps only the target character's head, torso, and limb meshes visible, hides unrelated meshes, and pauses animations on unrelated objects while preserving required deformation, constraint, and camera dependencies. If clothing and body share one mesh object, the object stays active while detection remains restricted to body faces. Both isolation toggles also apply to full **Scan Only** and **Export Sample** runs.
+- **Auto-Apply Repaired Action** (`自动应用修复后的动作`, default: on): Upon successful verification and archiving, renames the original action to `<OriginalName>_before_<RepairHash>` (derived from the repaired action; if the name exceeds Blender's length limit, the hash prefix is preserved) and binds the repaired copy. When unchecked, the original name and binding stay intact while the repaired action is saved in the archive. Auto-apply is skipped if no edits were made, the job was canceled, verification failed, or a shared action cannot be safely renamed.
+- **Iterations** (`迭代轮次`, default: 3, range: 1–10): Maximum repair passes. The job stops early when no further repairable contacts remain. During execution, sampling, review, and solving progress are displayed separately: sampling and review run concurrently, and solver progress is estimated from internal compute stages.
+- **Reference Camera** (`参考相机`): Supports perspective and orthographic cameras in the current scene. When left empty, NAAC constructs a frontal view from the F0 anatomical orientation. The camera constrains visual joint relationships during solving; report playback always uses a frontal full-body view.
+
+### Advanced Settings (`高级设置`)
+
+- **Deviation Constraint** (`偏离约束`, default: `0.35`, range: `0.00–1.00`): Controls cumulative bone rotation and 3D translation drift relative to the original action. Setting `0` constrains only the per-pass delta.
+- **Projection Weight** (`投影权重`, default: `1.00`, range: `0.00–3.00`): Preserves relative joint and two-hand screen-space relationships seen from the reference camera. Set to `0` to disable projection guidance while still checking the whole body.
+- **Statistics Start Frame** (`统计起帧`, default: `1`): Sets the starting frame for segmented whole-motion statistics without affecting which frames are checked.
+- **Inter-Batch Sampling Wait (ms)** (`采样批次间等待（毫秒）`, default: `50`, range: `0–200`): Pause duration inserted between sampling batches to keep the Blender UI responsive. Setting `0` disables intentional pauses without affecting per-frame detection accuracy.
+- **Report Directory** (`报告目录`, default: `//NAAC`): Parent folder where each run creates its own timestamped subdirectory. Large intermediate files are written to temporary storage and released when the job finishes.
+
+## F0 Reference, Mesh Reading, and Report Walkthrough
+
+### Mesh Reading and Topology Validation
+
+During sampling, NAAC selects the mesh reading path automatically for each mesh object:
+
+- For pure triangle meshes, NAAC verifies vertex corner indices, triangle ordering, and material indices at F0, and then reads evaluated corner indices and material indices in bulk via mesh attributes on each subsequent frame.
+- For meshes with quads/n-gons or where bulk attributes are unavailable, NAAC reads Blender's evaluated triangulation (`loop_triangles`) per frame.
+
+Both paths validate mesh topology and material assignments on every frame and abort sampling if either changes.
+
+### F0 Validation and Static Proximity Folding
+
+If F0 contains actual skin intersections, full-range jobs stop immediately; use **Tools → Inspect F0** (`工具 → 检查 F0`) to diagnose your reference pose.
+
+During review, repeated proximity that remains on the same F0 triangle pairs without decreasing in separation distance is folded out of alert highlights. New triangle contacts, worsened proximity, and actual intersections are never folded. Folding affects alert presentation only—the solver, raw counts, and exported data retain all records. You can inspect folded pairs under **Contact Details** (`碰撞明细`) or filter by the `F0重复近距` column in CSV exports.
+
+### Interactive Report (`Review.html`)
+
+- **Playback controls**: Press `Space` to play or pause, `Left`/`Right` arrow keys to step by 1 frame (hold `Shift` to step by 10 frames), `H` to toggle the red X-ray clipping overlay, and `L` to loop the active segment. Append `#F<frame>` to the URL to jump directly to a specific frame.
+- **Filtering and metadata**: Filter by **New Clipping** (`新增穿模`) to inspect intersections introduced after repair. Run parameters appear under **Run Log** (`运行记录`), and info icons beside each control explain metric definitions and usage.
+- **Contact Details** (`碰撞明细`): By default, displays pending clipping and danger-proximity items from the final pass, and can be switched to the original action or any intermediate pass. When **Pending Only** (`只看待复核`) is checked, consecutive frames of the same severity on the same region pair are merged into one segment, represented by the frame with the largest penetration area or smallest separation gap. Enter a frame number to inspect a single frame in detail. The **Attempted Passes** (`尝试轮次`) column shows when the solver attempted to fix a pair; whether risk remains is always determined by full re-evaluation.
+- **Motion Deviation** (`动作偏移`): Compares the original and final actions frame by frame. By default, it highlights frames where maximum joint displacement is ≥ 5 cm or maximum local bone rotation is ≥ 30°, merging consecutive hits and seeking playback to each segment's peak frame. Uncheck **Merge Consecutive Frames** (`合并连续帧`) for frame-by-frame inspection. Both thresholds can be adjusted or independently disabled, and **Reset** (`重置`) restores defaults. Click a row's info button to view individual joint and control-bone values. Playback deviation markers inherit these filter thresholds without changing the motion or solver settings.
+- **Export Video** (`导出视频`): Renders a local side-by-side comparison video in the browser at the original frame rate for the full clip, current segment, or a custom inclusive frame range. The red overlay follows the playback toggle by default, and version/frame labels can be turned off. MP4 (H.264) is selected by default when supported by the browser, with WebM available as an alternative. Comparison video export is unavailable for **Scan Only** reports.
+
+## Repair Behavior and Limitations
+
+- **Contact severity tiers**: Actual skin intersections and non-intersecting gaps below **2 mm** (danger proximity) are tallied separately, while **2–5 mm** serves as a watch zone. Local joint folds, intra-region contacts, and seam contacts are listed separately from cross-part contacts.
+- **Reference-anchored iterations**: Every solving pass starts from the latest Blender-evaluated pose while retaining the original action as the anchor for cumulative drift limits and camera projection targets. Constraints automatically scale to each frame's wrist spacing, hand size, and bone lengths.
+- **Finger and elbow safeguards**: Finger curves and Bézier handles are verified prior to archiving. Elbow compensation stays within the flexion/extension range demonstrated in the original action; frames exceeding the standard deflection budget are logged in `Elbows.csv` for review.
+- **Contact preservation and IK deferral**: Cross-part contacts that have already been separated constrain subsequent passes. When only a single end-effector IK control is available on a limb chain and repairing a joint fold on that chain would disturb an already separated contact, the solver defers that edit and logs the pass and region pair in `Deferred.csv`. All modified poses still undergo full-range verification.
+- **Fewer iterations and diagnostics**: To use fewer iterations, switch back to the original action, reduce **Iterations** (`迭代轮次`), and rerun. Per-frame projection errors appear in `Projection.csv` (in pixels when a camera is bound, or frontal-projection millimeters otherwise). Bilateral wrist and hand relative errors measure changes in the left-to-right connecting vector relative to the original action, capturing left/right ordering reversals.
+- **Scope limits**: Patch area estimates report the larger connected penetrated patch of the two colliding sides. Integer-frame verification does not cover subframe motion, clothing thickness, or cloth simulation; see the [Technical Reference](Reference.md) for measurement details.
+
+## License and Attribution
+
+**NAAC-Plugin** is licensed under [GPL-3.0-or-later](../LICENSE). The optional **NAAC-Solver** is licensed under [NGPLv3](https://github.com/ProjectNRY/NGPL) (project-specific English and Chinese license texts and notices are included in `private/NAAC-Solver/` and at the root of the solver ZIP), while its bundled `naac_frames.py` retains GPL-3.0-or-later.
+
+When sharing or delivering outputs generated by the solver, retrieve `Credits.txt` from the report's **Downloads** (`下载`) section and include the attribution in your description, credits, or accompanying notes:
+
+> NAAC-Solver (ProjectNRY/NAAC) by CyanFalse (ProjectNRY)
+
+Selling the software to enterprises or using it for enterprise commercial purposes requires separate authorization outside NGPLv3.

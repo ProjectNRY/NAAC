@@ -2,3 +2,4 @@
 *.dll binary
 *.so binary
 *.zip binary
+*.mp4 binary

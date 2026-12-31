@@ -3,13 +3,53 @@ from datetime import datetime
 from pathlib import Path
 import bpy
 
-from . import repair
-from .action_edit import bind
-from .mmd_surface import CN, find_rig, rig_choices
-from .jobs import load
+from . import ADDON_ID, repair
+from .action_edit import bind, repair_range, load_repair
+from .mmd_surface import CN, find_rig, rig_choices, mmd_ready
+from .bridge import executable, PROGRAM_NAME, SolverUnavailable
+
+
+class NAAC_Preferences(bpy.types.AddonPreferences):
+    bl_idname = ADDON_ID
+    solver_path: bpy.props.StringProperty(
+        name="求解器", subtype="FILE_PATH",
+        description="选择 NAAC-Solver 包中的 NAACSolver.py，留空时自动查找")
+
+    def draw(self, context):
+        self.layout.prop(self, "solver_path")
+
+
+def _default_range(self, context):
+    if self.range_mode == 'CUSTOM' and not self.is_property_set('repair_end'):
+        self.repair_end = context.scene.frame_end
+
+
+def _range_args(opts):
+    if opts.range_mode == 'CUSTOM':
+        return dict(repair_start=opts.repair_start, repair_end=opts.repair_end)
+    return {}
+
+
+def _span(first, last):
+    return f'F{first}' if first == last else f'F{first} – F{last}'
 
 
 class NAAC_Settings(bpy.types.PropertyGroup):
+    range_mode: bpy.props.EnumProperty(name='修正范围', default='FULL', update=_default_range,
+        items=[('FULL', '完整动作', '从 F1 修正至场景结束帧，保留 F0 参考姿态'),
+               ('CUSTOM', '自定义区间', '仅修正指定的整数帧，始终复查整段动作')])
+    repair_start: bpy.props.IntProperty(name='起始帧', default=1, soft_min=1,
+        description='包含此帧，F0 为参考姿态')
+    repair_end: bpy.props.IntProperty(name='结束帧', default=1, soft_min=1,
+        description='包含此帧。与起始帧相同时只修正一帧')
+    auto_apply: bpy.props.BoolProperty(name='自动应用修复后的动作',default=True,
+        description='成功后备份原动作并切换到修复版。关闭时可稍后手动应用')
+    disable_rigid_body: bpy.props.BoolProperty(name='解算时禁用刚体世界',default=True,
+        description='在采样副本中暂停刚体模拟，避免缓存干扰。依赖刚体驱动身体时可关闭')
+    mute_other_meshes: bpy.props.BoolProperty(name='解算时静音其它网格',default=True,
+        description='仅显示当前角色的主体网格，跳过无关网格动画，保留人体形变和相机依赖')
+    sample_wait_ms: bpy.props.IntProperty(name='采样批次间等待（毫秒）',min=0,max=200,default=50,
+        description='两批采样间主动等待的时间。0 表示立即继续，不影响检测精度')
     iterations: bpy.props.IntProperty(name='迭代轮次',min=1,max=10,default=3,
         description='采用最后完成复查的一轮，可提前结束')
     motion_start: bpy.props.IntProperty(name='统计起帧',min=0,default=1,
@@ -22,6 +62,26 @@ class NAAC_Settings(bpy.types.PropertyGroup):
         description='为每次报告建立单独目录。大文件写入临时目录')
 
 
+class LIVE_NYIRUSU_NAAC_OT_check_body(bpy.types.Operator):
+    bl_idname='live_nyirusu_naac.check_body'
+    bl_label='检查主体范围'
+    bl_description='本地核对骨架、人体分区和网格规模，不进行穿模判定'
+
+    def execute(self,context):
+        from .mmd_surface import BodySurface
+        if repair.current or context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
+            self.report({'INFO'},'请先结束采样并暂停播放')
+            return {'CANCELLED'}
+        try:
+            body=BodySurface(context)
+            self.report({'INFO'}, f'{body.rig.name} · {len(body.parts)} 个主体网格 · '
+                        f'{len(body.xyz):,} 顶点 · {len(body.faces):,} 三角面')
+        except Exception as exc:
+            self.report({'ERROR'},str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
     bl_idname='live_nyirusu_naac.repair'
     bl_label='检测并修复'
@@ -31,7 +91,7 @@ class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
     def description(cls,context,properties):
         if properties.scan_only:
             return '从 F0 检查到场景末帧并生成报告，不创建修复版'
-        return '逐轮复查全段，显示最后一轮，保留原动作'
+        return '逐轮复查全段，保留原动作，可在完成后自动切换修复版'
 
     def execute(self,context):
         opts=context.window_manager.live_nyirusu_naac
@@ -44,7 +104,12 @@ class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
             repair.start(context,output,iterations=0 if self.scan_only else opts.iterations,
                          motion_start=opts.motion_start,
                          camera=context.scene.live_nyirusu_naac_camera,
-                         fidelity=opts.fidelity,visual=opts.visual)
+                         fidelity=opts.fidelity,visual=opts.visual,auto_apply=opts.auto_apply,
+                         disable_rigid_body=opts.disable_rigid_body,mute_other_meshes=opts.mute_other_meshes,
+                         sample_wait_ms=opts.sample_wait_ms, **_range_args(opts))
+        except SolverUnavailable as exc:
+            self.report({'INFO'},str(exc))
+            return {'CANCELLED'}
         except Exception as err:
             self.report({'ERROR'},str(err))
             return {'CANCELLED'}
@@ -67,16 +132,20 @@ class LIVE_NYIRUSU_NAAC_OT_show_motion(bpy.types.Operator):
     preview: bpy.props.BoolProperty(default=True)
     def execute(self,context):
         status=repair.last
-        if not status or repair.current or context.mode!='OBJECT' or context.screen.is_animation_playing:
+        if not status or repair.current or context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
             self.report({'ERROR'},'请先停播并完成当前任务')
             return {'CANCELLED'}
         try:
-            info=load(Path(status['output'])/'Action.json')
+            info=load_repair(status['output'])
             rig=context.scene.objects.get(info['rig'])
             if (bpy.data.filepath!=info['project'] or not rig or find_rig(context)!=rig or not rig.animation_data or
                     not rig.animation_data.action or rig.animation_data.action.name not in
                     {status.get('original'),status.get('preview')}):
                 raise ValueError('场景或活动动作已变化，请在动作编辑器选择动作')
+            if status.get('stored_only'):
+                if self.preview:
+                    repair.apply_stored(context,rig,status)
+                return {'FINISHED'}
             action=bpy.data.actions[status['preview'] if self.preview else status['original']]
             old=rig.animation_data.action
             if old.users==1 and not old.library:
@@ -103,7 +172,7 @@ class LIVE_NYIRUSU_NAAC_OT_recover(bpy.types.Operator):
     def execute(self,context):
         from .action_edit import recover
         try:
-            if repair.current or context.mode!='OBJECT' or context.screen.is_animation_playing:
+            if repair.current or context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
                 raise ValueError('请先暂停播放并结束当前任务')
             copy=recover(context,self.filepath)
             self.report({'INFO'},'请在动作编辑器选择 '+copy.name)
@@ -116,7 +185,7 @@ class LIVE_NYIRUSU_NAAC_OT_recover(bpy.types.Operator):
 class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
     bl_idname = "live_nyirusu_naac.export_sample"
     bl_label = "导出采样"
-    bl_description = "保存动作网格和骨架数据，供离线复查"
+    bl_description = "仅导出动作网格和骨架数据，供独立求解器读取"
 
     def execute(self, context):
         opts = context.window_manager.live_nyirusu_naac
@@ -125,14 +194,15 @@ class LIVE_NYIRUSU_NAAC_OT_export_sample(bpy.types.Operator):
             return {"CANCELLED"}
         folder = Path(bpy.path.abspath(opts.directory)) / datetime.now().strftime("Capture_%Y%m%d_%H%M%S_%f")
         try:
-            repair.export_sample(context, folder)
+            repair.export_sample(context, folder, sample_wait_ms=opts.sample_wait_ms,
+                                 disable_rigid_body=opts.disable_rigid_body, mute_other_meshes=opts.mute_other_meshes)
         except Exception as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         return {"FINISHED"}
 
 
-CLASSES=(NAAC_Settings,LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
+CLASSES=(NAAC_Preferences,NAAC_Settings,LIVE_NYIRUSU_NAAC_OT_check_body,LIVE_NYIRUSU_NAAC_OT_repair,LIVE_NYIRUSU_NAAC_OT_stop,LIVE_NYIRUSU_NAAC_OT_show_motion,LIVE_NYIRUSU_NAAC_OT_recover,
          LIVE_NYIRUSU_NAAC_OT_export_sample)
 
 
@@ -144,8 +214,8 @@ def _line(layout, title, value, icon='NONE'):
     right.label(text=str(value),translate=False)
 
 
-def _section(layout,name,title):
-    header,body=layout.panel('live_nyirusu_naac_'+name,default_closed=True)
+def _section(layout,name,title,*,closed=True):
+    header,body=layout.panel('live_nyirusu_naac_'+name,default_closed=closed)
     header.label(text=title)
     return body
 
@@ -153,9 +223,17 @@ def _section(layout,name,title):
 def _progress(layout,job):
     state=job.state
     if getattr(job, "exporting", False):
+        _line(layout,'骨架',job.rig.name,'ARMATURE_DATA')
+        action=job.rig.animation_data.action if job.rig.animation_data else None
+        _line(layout,'动作',action.name if action else '未绑定','ACTION')
+        _line(layout,'导出范围',_span(0,state['total']-1),'PREVIEW_RANGE')
         layout.progress(factor=state["done"] / state["total"], type="BAR", text="导出采样")
         layout.operator("live_nyirusu_naac.cancel", text="停止并恢复", icon="CANCEL")
         return
+    _line(layout,'骨架',job.info['rig'],'ARMATURE_DATA')
+    _line(layout,'动作',job.info['action'],'ACTION')
+    _line(layout,'修正范围' if job.info['iterations'] else '检测选区',
+          _span(job.info['repair_start'],job.info['repair_end']),'PREVIEW_RANGE')
     phase=state['phase']
     solving=phase=='联合求解骨骼'
     step=job.step+int(solving)
@@ -187,7 +265,7 @@ def _progress(layout,job):
 
 
 def _result(layout,context,rig,state,ready):
-    if not state or state.get('project',bpy.data.filepath)!=bpy.data.filepath:
+    if not state or state['project']!=bpy.data.filepath:
         return
     if state.get('rig') and (not rig or rig.name!=state['rig']):
         return
@@ -208,7 +286,7 @@ def _result(layout,context,rig,state,ready):
         box.operator("wm.path_open",text="打开采样目录",icon="FILE_FOLDER").filepath=state["output"]
         return
     selected=state.get('preview')
-    title='检测结果' if state.get('scan_only') else ('已采用第 %d 轮'%state['best'] if selected else '保留原动作')
+    title='检测结果' if state.get('scan_only') else ('已复查第 %d 轮'%state['best'] if selected else '保留原动作')
     seconds=round(state['seconds'])
     duration=f'{seconds//60} 分 {seconds%60:02d} 秒' if seconds>=60 else f'{seconds} 秒'
     _line(box,title,duration,'CHECKMARK')
@@ -219,25 +297,32 @@ def _result(layout,context,rig,state,ready):
         row.enabled=ready and active in {state['original'],selected}
         for name,text,preview in ((state['original'],'原动作',False),(selected,'修复版',True)):
             cell=row.row(align=True)
-            cell.enabled=name in bpy.data.actions and name!=active
+            if preview and state.get('stored_only'):
+                text='应用修复版'
+            else:
+                cell.enabled=name in bpy.data.actions and name!=active
             cell.operator('live_nyirusu_naac.show_motion',text=text,depress=name==active).preview=preview
         if state.get('notice'):
-            box.label(text='未自动切换动作',icon='INFO')
+            box.label(text=state['notice'],icon='INFO')
     brief=state.get('summary')
     if brief:
-        before=state.get('before',{})
+        before=state['before']
+        if state['range_mode']=='CUSTOM':
+            _line(box,'本次选区',_span(state['repair_start'],state['repair_end']))
+            outside=brief['outside']
+            _line(box,'区间外相交',f"{outside['cross']['frames']:,} 帧")
+            before,brief=before['selected'],brief['selected']
         for key,name in [('cross','相交'),('alerts','危险近距')]:
-            field=key if key in brief else 'danger'
-            orig=before.get(field,{}).get('frames')
-            new=brief[field]['frames']
-            value=f'{orig:,} → {new:,} 帧' if selected and orig is not None else f'{new:,} 帧'
+            orig=before[key]['frames']
+            new=brief[key]['frames']
+            value=f'{orig:,} → {new:,} 帧' if selected else f'{new:,} 帧'
             _line(box,name,value)
-        folded=brief.get('static_near',{}).get('pairs',0)
+        folded=brief['static_near']['pairs']
         if folded:
             _line(box,'重复近距已折叠',f'{folded:,} 组')
     row=box.row(align=True)
     row.scale_y=1.15
-    report=state.get('report_file') or Path(state['output'])/'Review.html'
+    report=Path(state['output'])/'Review.html'
     row.operator('wm.path_open',text='打开报告',icon='FILE_TEXT').filepath=str(report)
     row.operator('wm.path_open',text='',icon='FILE_FOLDER').filepath=state['output']
 
@@ -246,7 +331,7 @@ def _single(layout,info):
     box=layout.box()
     _line(box,f"F{info['frame']}  单帧检查",f"{info['elapsed']:.2f} 秒")
     _line(box,'相交',f"{info['crossings']:,} 对")
-    folded=info.get('folded',0)
+    folded=info['folded']
     _line(box,'危险近距',f"{info['near_pairs']-folded} 组")
     if info['frame'] and info.get('baseline_hits'):
         box.label(text=f"F0 相交 {info['baseline_hits']} 对",icon='ERROR')
@@ -262,7 +347,7 @@ def _single(layout,info):
     if details is not None:
         _line(details,info['rig'],f"{info['faces']:,} 面")
         for r in info['rows']:
-            if r.get('static_near') or (not r['crossings'] and r['distance']>=2):
+            if r['static_near'] or (not r['crossings'] and r['distance']>=2):
                 continue
             value=f"{r['crossings']:,} 对" if r['crossings'] else f"{r['distance']:.3f} mm"
             _line(details,r['name'].replace(' / ','与'),value)
@@ -270,7 +355,7 @@ def _single(layout,info):
         static=_section(layout,'StaticNear',f'重复近距  {folded} 组')
         if static is not None:
             for r in info['rows']:
-                if r.get('static_near'):
+                if r['static_near']:
                     _line(static,r['name'].replace(' / ','与'),f"{r['distance']:.3f} mm")
 
 def draw(layout,context,scan=None):
@@ -293,21 +378,35 @@ def draw(layout,context,scan=None):
     else:
         _line(top,'骨架',rig.name if rig else '未识别','ARMATURE_DATA')
     _line(top,'动作',action.name if action else '未绑定','ACTION')
-    _line(top,'范围',f'F0 – F{scene.frame_end}','PREVIEW_RANGE')
+    range_error=''
+    try:
+        args=_range_args(opts)
+        first,last=repair_range(scene.frame_end,args.get('repair_start'),args.get('repair_end'))
+        summary=_span(first,last)
+    except ValueError as exc:
+        range_error=str(exc)
+        summary='范围无效'
+    _line(top,'修正范围',summary,'PREVIEW_RANGE')
     layout.separator(factor=.5)
-    config=layout.column(align=True)
-    config.use_property_split=True
-    config.prop(opts,'iterations')
-    config.prop(scene,'live_nyirusu_naac_camera',text='参考相机')
-    if not scene.live_nyirusu_naac_camera and opts.visual:
-        row=config.row()
-        row.alignment='RIGHT'
-        row.label(text='正面视图',icon='ORIENTATION_VIEW')
+    try:
+        executable()
+        configured = True
+    except SolverUnavailable:
+        configured = False
+    addon=context.preferences.addons.get(ADDON_ID)
+    if not configured and addon:
+        layout.prop(addon.preferences,'solver_path',text='求解器')
     reason=''
-    if not ready:
+    if not mmd_ready():
+        reason='请先启用 MMD Tools'
+    elif range_error:
+        reason=range_error
+    elif not configured:
+        reason=f'选择 {PROGRAM_NAME} 以启用精确检测与修复'
+    elif not ready:
         reason='请切到物体模式' if context.mode!='OBJECT' else '请暂停播放'
     elif not rig:
-        reason='请选择角色骨架' if choices else '未找到角色骨架'
+        reason='请选择角色骨架' if choices else '请检查 MMD 骨架的日文原名'
     elif not action:
         reason='请先绑定动作'
     elif scene.frame_end<max(1,opts.motion_start):
@@ -315,13 +414,32 @@ def draw(layout,context,scan=None):
     elif not opts.directory or (opts.directory.startswith('//') and not bpy.data.filepath):
         reason='请设置报告目录'
     if reason:
-        layout.label(text=reason,icon='INFO')
-    buttons=layout.column(align=True)
-    buttons.enabled=not reason
-    primary=buttons.row(align=True)
-    primary.scale_y=1.45
-    primary.operator('live_nyirusu_naac.repair',icon='PLAY').scan_only=False
-    buttons.operator('live_nyirusu_naac.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
+        layout.label(text=reason,icon='ERROR' if range_error else 'INFO')
+    task=_section(layout,'Task','任务配置',closed=False)
+    if task is not None:
+        config=task.column(align=True)
+        config.use_property_split=True
+        config.prop(opts,'range_mode')
+        if opts.range_mode=='CUSTOM':
+            config.prop(opts,'repair_start')
+            config.prop(opts,'repair_end')
+            config.label(text=f'全身复查 F0 – F{scene.frame_end}',icon='INFO')
+        config.prop(opts,'iterations')
+        config.prop(scene,'live_nyirusu_naac_camera',text='参考相机')
+        if not scene.live_nyirusu_naac_camera and opts.visual:
+            row=config.row()
+            row.alignment='RIGHT'
+            row.label(text='正面视图',icon='ORIENTATION_VIEW')
+        toggles=task.column(align=True)
+        toggles.prop(opts,'disable_rigid_body')
+        toggles.prop(opts,'mute_other_meshes')
+        toggles.prop(opts,'auto_apply')
+        buttons=task.column(align=True)
+        buttons.enabled=not reason
+        primary=buttons.row(align=True)
+        primary.scale_y=1.45
+        primary.operator('live_nyirusu_naac.repair',icon='PLAY').scan_only=False
+        buttons.operator('live_nyirusu_naac.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
     _result(layout,context,rig,repair.last,ready)
     advanced=_section(layout,'Options','高级设置')
     if advanced is not None:
@@ -330,12 +448,18 @@ def draw(layout,context,scan=None):
         col.prop(opts,'fidelity',slider=True)
         col.prop(opts,'visual',slider=True)
         col.prop(opts,'motion_start')
+        col.prop(opts,'sample_wait_ms')
+        if configured and addon:
+            advanced.prop(addon.preferences,'solver_path',text='求解器')
         advanced.label(text='报告目录')
         advanced.prop(opts,'directory',text='')
     tools=_section(layout,'Tools','工具')
     if tools is not None:
-        row=tools.row(align=True)
+        row=tools.row()
         row.enabled=ready and bool(rig)
+        row.operator('live_nyirusu_naac.check_body',icon='MESH_DATA')
+        row=tools.row(align=True)
+        row.enabled=ready and bool(rig) and configured
         row.operator('live_nyirusu_naac.scan_body',text='检查当前帧').current=True
         row.operator('live_nyirusu_naac.scan_body',text='检查 F0').current=False
         row=tools.row()

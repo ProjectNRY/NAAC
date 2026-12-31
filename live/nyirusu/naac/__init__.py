@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """MMD skin collision inspection and iterative action-copy repair."""
 bl_info = {
-    "name": "N-MMDAutoAntiClipping",
+    "name": "NAAC-Plugin",
     "author": "CyanFalse (ProjectNRY)",
-    "version": (0, 8, 1),
-    "blender": (4, 3, 0),
-    "location": "View3D > Sidebar > N-MMDAutoAntiClipping",
+    "version": (0, 9, 1),
+    "blender": (4, 4, 0),
+    "location": "View3D > Sidebar > NAAC-Plugin",
     "description": "MMD 动作穿模检测与修复",
     "category": "Animation",
 }
 
 import time
 
+ADDON_ID = __package__.replace(".", "_")
+
 from .mmd_surface import BodySurface, seam_ids, character_rig
-from .contact import Detector, StaticNear
+from . import bridge
 
 
 def inspect_frame(context, current=False):
@@ -21,40 +23,34 @@ def inspect_frame(context, current=False):
     scene = context.scene
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
         raise ValueError("请在物体模式下停播后检查")
+    import numpy as np
+    from .mmd_surface import find_rig
+    from .stage import open_stage
+    program = bridge.check()
     start = time.perf_counter()
     f, sub = scene.frame_current, scene.frame_subframe
+    options = context.window_manager.live_nyirusu_naac
+    rig = find_rig(context)
+    stage = open_stage(context, rig, None, options.disable_rigid_body, options.mute_other_meshes)
     try:
-        if (f, sub) != (0, 0.0):
-            scene.frame_set(0)
-        mesh = BodySurface(context)
+        mesh = BodySurface(context, stage.rig, scope=stage.scope)
+        mesh.objects = np.asarray([stage.names[name] for name in mesh.objects])
         weld = seam_ids(mesh.xyz)
-        det = Detector(mesh.faces, weld, mesh.regions)
-        base, initial = det.scan(mesh.xyz, mesh.faces, 0, mesh.objects, mesh.tri_ids, with_hits=True)
-        result = base
+        pair = None
         if current and (f != 0 or sub):
             from .rig_track import RigTrack
-            from .patches import PatchMap
-            track = RigTrack(mesh,context.evaluated_depsgraph_get(),2)
-            scene.frame_set(f, subframe=sub)
+            track = RigTrack(mesh, context.evaluated_depsgraph_get(), 2)
+            stage.scene.frame_set(f, subframe=sub)
             graph = context.evaluated_depsgraph_get()
             xyz, faces = mesh.read(graph)
-            track.record(1,graph)
-            result,hits = det.scan(xyz,faces,f,mesh.objects,mesh.tri_ids,with_hits=True,
-                                  reference=StaticNear(mesh.faces,initial))
-            result['subframe'] = sub
-            sample = track.frame_data(xyz,faces,weld)
-            patches = PatchMap(sample).measure(1,hits)
-            for item in patches:
-                item['frame'] = f
-            result['patches'] = patches
-        result['folded'] = sum(row.get('static_near',False) for row in result['rows'])
-        result['rig'] = mesh.rig.name
-        result['baseline_hits'] = base['crossings']
+            track.record(1, graph)
+            pair = (f, sub, xyz, faces, track)
+        result = bridge.inspect(mesh, weld, current=pair, program=program)
+        result['rig'] = rig.name
         result['elapsed'] = time.perf_counter() - start
         return result
     finally:
-        if (scene.frame_current, scene.frame_subframe) != (f, sub):
-            scene.frame_set(f, subframe=sub)
+        stage.close()
 
 
 try:
@@ -91,6 +87,9 @@ if bpy:
             _last = None
             try:
                 info = inspect_frame(context, self.current)
+            except bridge.SolverUnavailable as exc:
+                self.report({'INFO'}, str(exc))
+                return {'CANCELLED'}
             except Exception as exc:
                 self.report({'ERROR'}, str(exc))
                 return {'CANCELLED'}
@@ -124,13 +123,17 @@ def register():
         description="记录原动作逐帧的相机位置、朝向和镜头。留空时按参考姿态的正面计算")
     for cls in (LIVE_NYIRUSU_NAAC_OT_scan_body, LIVE_NYIRUSU_NAAC_PT_body):
         bpy.utils.register_class(cls)
+    for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.save_pre):
+        handlers.append(panel.repair.interrupt_job)
 
 
 def unregister():
     global _last
     _last = None
-    if panel.repair.current:
-        panel.repair.current.cancel=True
+    for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.save_pre):
+        if panel.repair.interrupt_job in handlers:
+            handlers.remove(panel.repair.interrupt_job)
+    panel.repair.interrupt_job()
     for cls in (LIVE_NYIRUSU_NAAC_PT_body, LIVE_NYIRUSU_NAAC_OT_scan_body):
         bpy.utils.unregister_class(cls)
     del bpy.types.WindowManager.live_nyirusu_naac

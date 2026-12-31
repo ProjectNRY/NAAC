@@ -1,8 +1,8 @@
 __pycache__/
 *.py[cod]
 /build/
+/private/NAAC-Solver/build/
 /dist/
-/private/
 *.dll
 *.so
 *.exe

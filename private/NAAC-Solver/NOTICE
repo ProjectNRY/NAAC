@@ -1,0 +1,24 @@
+NAAC-Solver
+ProjectNRY/NAAC
+Copyright (c) 2026 CyanFalse (ProjectNRY)
+
+The NAAC-Solver launcher, Python implementation, native kernels, build
+configuration and report viewer are licensed under NGPLv3
+(LicenseRef-NGPL-3.0). See LICENSE and its translation LICENSE.zh-CN.
+The release contains the corresponding source and build instructions.
+
+When sharing outputs, include the following credit and any applicable
+derivative authors as required by section 6.
+
+    NAAC-Solver (ProjectNRY/NAAC) by CyanFalse (ProjectNRY)
+
+NGPLv3 does not authorize sales to enterprises or enterprise commercial
+use. It does not grant permission to resell this original build.
+
+Separately licensed material
+
+The bundled naac_frames.py retains GPL-3.0-or-later. Its source is
+live/nyirusu/naac/naac_frames.py in the repository. Its GPL text and
+attribution notice are at the repository root and in licenses/naac_frames/
+in the solver ZIP. NGPLv3 imposes no conditions on that file itself.
+Toolchain and runtime components retain their respective licenses.

@@ -1,28 +1,74 @@
-# N-MMDAutoAntiClipping
+# Nyirusu Auto Anti Clipping
 
-Blender 的 MMD 人物自碰撞工具。按角色采样，在动作副本上迭代修正穿模，保留原动作，生成带红色高亮和左右回放的离线报告。
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/banner-light.svg" />
+    <img src="./docs/assets/banner-light.svg" alt="NAAC — Automatic body anti-clipping for MMD in Blender" width="100%" />
+  </picture>
+</div>
 
-## 安装
+English | [简体中文](README.zh-CN.md)
 
-1. 选择与机器匹配的插件 ZIP。Windows x64 使用 `windows-x64.zip`，Linux x86_64 使用 `linux-x64.zip`。
-2. 在 Blender 4.3 或更新版本中，打开「偏好设置 → 插件 → 从磁盘安装」，选中完整 ZIP 并启用。
-3. 将参考姿势放在 F0，切到物体模式并暂停播放。按 N 打开 **N-MMDAutoAntiClipping**，选择角色骨架，点击「检测并修复」。
+NAAC is a Blender add-on for automatically detecting and repairing body clipping on MMD characters.
 
-[使用说明](docs/Usage.md) 和 [技术参考](docs/Reference.md)
+> NAAC uses distance-based collision checks on the skinned meshes driven by MMD bones during animation playback, automatically deflecting colliding motions via keyframes while applying camera-priority guidance to preserve visual consistency—preventing body clipping while staying as faithful as possible to the original animation.
+>
+> Designed as an automated pre-pass before cloth simulation, NAAC operates only on the bare body mesh of MMD character models by default, ignoring existing clothing.
 
-## 构建
+<video src="./demo/01.mp4" controls width="100%"></video>
+[Watch Demo Video](./demo/01.mp4)
 
-在仓库根目录或解压后的 `live_nyirusu_naac` 目录中，使用 Python 3.11+、CMake 3.21+ 和 C++17 编译器构建。
+<details>
+<summary>Credits</summary>
 
-| 目标 | 工具链 | 命令 |
-| --- | --- | --- |
-| Windows x64 | Visual Studio 的 C++ x64 和 CMake 组件 | `py -3.13 tools/build.py` |
-| Linux x86_64 | GCC 或 Clang，CMake | `python3 tools/build.py` |
+- **Motion**: Dystopia (by Dystopia)
+- **Character Model**: CyanFalse (by CyanFalse)
+- **Anti-Clipping Solver**: ProjectNRY/NAAC (by CyanFalse)
 
-脚本将四个 C++ 模块编译成一个动态库，随插件、对应源码和构建脚本一起放入 `dist/` 下的平台 ZIP，并生成 SHA-256 校验文件。GitHub Actions 在两个平台分别构建，版本标签 `vX.Y.Z` 与插件版本匹配时发布两个安装包。
+</details>
 
-## 许可
+## Build
 
-插件、C++ 求解器和报告代码统一采用 [GPL-3.0-or-later](LICENSE)。作者为 CyanFalse (ProjectNRY)，见 [NOTICE](NOTICE)。
+### Prerequisites
 
-我们希望再分发者优先链接原项目，避免直接转售未经改动的安装包。也欢迎在作品中提及本项目。这些是自愿倡议，不限制 GPL 授予的权利。
+- Python 3.11+
+- CMake 3.21+
+
+### Build Commands
+
+Run from the repository root:
+
+```shell
+python tools/build.py
+```
+
+Build artifacts and checksum files are written to `dist/`.
+
+To compile only the `NAAC-Solver` C++ native library directly with CMake, run inside `private/NAAC-Solver/`:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+cmake --install build --config Release --prefix naac_solver
+```
+
+## Documentation
+
+- [User Guide](docs/Usage.md)
+- [Technical Reference](docs/Reference.md)
+- [Validation Record](docs/Validation.md)
+- [NAAC-Solver Guide](private/NAAC-Solver/README.md) & [File Protocol v3](private/NAAC-Solver/PROTOCOL.md)
+
+## License
+
+- Both the solver and the Blender add-on are open source, under different licenses:
+- **NAAC-Plugin & build tools**: Licensed under [GPL-3.0-or-later](LICENSE) (see [NOTICE](NOTICE)).
+- **NAAC-Solver** (including native libraries, Python solver, and report viewer): Licensed under [NGPLv3](private/NAAC-Solver/LICENSE).
+    - **Without additional authorization, all works produced using this project must credit ProjectNRY/NAAC (or at least ProjectNRY/NAAC/NAAC-Solver); failure to do so constitutes a violation of the license.**
+    - **Individuals may monetize output works under the license terms, but selling the software to enterprises or using it for enterprise commercial purposes requires separate authorization from the author.**
+    - Forking and integration are permitted, provided that projects built on this project are open-sourced under NGPL or a more permissive open-source license.
+    - Selling compiled builds in any form is prohibited. When developing products based on this project, do not reuse precompiled binaries—you must build from source.
+- To request a GPL license, a more permissive license, or a commercial license for NAAC-Solver, please contact CyanFalse (chenyf#cyfan.top).
+
+> NAAC-Solver (ProjectNRY/NAAC) by CyanFalse (ProjectNRY)

@@ -7,25 +7,13 @@ from pathlib import Path
 import numpy as np
 
 from .mmd_surface import BodySurface, seam_ids
-from .contact import Detector
-from .jobs import save
-
-
-def _baseline(mesh, weld, cache):
-    """Only reuse F0 within a session when the entire detector input matches."""
-    data = (mesh.xyz, mesh.faces, weld, mesh.regions, mesh.objects, mesh.tri_ids)
-    if cache and all(np.array_equal(a, b) for a, b in zip(data, cache["input"])):
-        return cache["result"]
-    detector = Detector(mesh.faces, weld, mesh.regions)
-    result = detector.scan(mesh.xyz, mesh.faces, 0, mesh.objects, mesh.tri_ids)
-    result.update(folded=0, baseline_hits=result["crossings"])
-    if cache is not None:
-        cache.update(input=tuple(np.copy(item) for item in data), result=result)
-    return result
+from . import bridge
+from .naac_frames import FaceWriter, FORMAT
 
 
 def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, on_finish=None,
-            camera=None, stream=None, check_baseline=True, baseline_cache=None):
+            camera=None, stream=None, check_baseline=True, program=None,
+            stage=None, sample_wait_ms=50):
     import bpy
     scene, project = context.scene, bpy.data.filepath
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
@@ -42,8 +30,12 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
     original = (scene.frame_current, scene.frame_subframe)
     t0 = time.perf_counter()
     timings=dict(evaluate=0.,mesh=0.,pose_camera=0.,between_ticks=0.)
+    wait_ms=max(0,min(200,int(sample_wait_ms)))
+    timings.update(batches=0,requested_wait=0.,scheduler_overhead=0.)
     yielded=None
-    meta = dict(format='character-collision-v1', status='running', source=project, start=0, end=end,
+    triangles=None
+    meta = dict(format=FORMAT, status='running', source=project, start=0, end=end,
+                sample_wait_ms=wait_ms,
                 fps=scene.render.fps/scene.render.fps_base, units='mm')
     def status(state, **extra):
         meta.update(status=state, **extra)
@@ -61,23 +53,27 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
     try:
         if original != (0, 0.):
             scene.frame_set(0)
-        obj = BodySurface(context,rig=rig)
+        obj = BodySurface(context,rig=rig,scope=stage.scope if stage else None)
+        if stage:
+            obj.objects = np.asarray([stage.names[name] for name in obj.objects])
+            meta.update(disable_rigid_body=stage.disable_rigid_body, mute_other_meshes=stage.mute_other_meshes,
+                        hidden_meshes=stage.hidden, muted_meshes=stage.muted, fallback=stage.fallback)
         weld = seam_ids(obj.xyz)
         baseline = None
         if check_baseline:
-            baseline = _baseline(obj, weld, baseline_cache)
-            save(out / "Baseline.json", baseline)
+            baseline = bridge.inspect(obj, weld, program=program)
+            bridge.save(out / "Baseline.json", baseline)
             if end and baseline["crossings"]:
                 raise RuntimeError(f"F0 存在 {baseline['crossings']} 对相交，请先处理基准网格")
-        meta.update(rig=obj.rig.name, regions=sorted(set(obj.regions)), bone_keys=obj.sources,
+        meta.update(rig=stage.names[obj.rig.name] if stage else obj.rig.name, regions=sorted(set(obj.regions)), bone_keys=obj.sources,
                     vertices=len(obj.xyz), triangles=len(obj.faces))
         np.savez(out/'Surface.npz', weld=weld, regions=obj.regions, objects=obj.objects,
                  triangle_ids=obj.tri_ids, materials=obj.materials)
         xyz = np.lib.format.open_memmap(out/'Positions.npy', mode='w+', dtype=np.float64,
                                         shape=(end+1, *obj.xyz.shape))
-        triangles = np.lib.format.open_memmap(out/'Faces.npy', mode='w+', dtype=np.int32,
-                                              shape=(end+1, *obj.faces.shape))
-        xyz[0], triangles[0] = obj.xyz, obj.faces
+        triangles = FaceWriter(out, end+1, obj.faces, obj.fixed)
+        xyz[0] = obj.xyz
+        status('running', face_format='constant' if obj.fixed else 'delta')
         track = camera_track = None
         if end:
             from .rig_track import RigTrack
@@ -90,28 +86,40 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
         prefix=0
         cursor = 1
     except Exception:
+        if triangles is not None: triangles.close()
         status('failed', error=traceback.format_exc())
         restore()
         raise
 
     def tick():
-        nonlocal cursor,prefix,yielded
+        nonlocal cursor,prefix,yielded,xyz,triangles
+        if triangles is None: return None
         try:
             if yielded is not None:
-                timings['between_ticks']+=time.perf_counter()-yielded
+                delay=time.perf_counter()-yielded
+                remaining=wait_ms/1000.-delay
+                if remaining>0.:
+                    if guard: guard(cursor-1)
+                    return remaining
+                timings['between_ticks']+=delay
+                timings['scheduler_overhead']+=max(0.,delay-wait_ms/1000.)
             if bpy.data.filepath != project or bpy.context.scene != scene:
                 raise RuntimeError('采样时切换了场景')
             if bpy.context.mode != 'OBJECT' or (bpy.context.screen and bpy.context.screen.is_animation_playing):
                 raise RuntimeError('采样中止，播放或编辑状态已改变')
             if guard:
                 guard(cursor-1)
-            until = time.perf_counter()+.16
+            timings['batches']+=1
+            # Amortize longer requested waits while keeping the foreground responsive.
+            until = time.perf_counter()+min(.40,.16+wait_ms*.001)
             while cursor <= end and time.perf_counter() < until:
                 begin=time.perf_counter()
                 scene.frame_set(cursor)
                 graph = bpy.context.evaluated_depsgraph_get()
                 evaluated=time.perf_counter()
-                xyz[cursor], triangles[cursor] = obj.read(graph)
+                sample, faces = obj.read(graph, xyz[cursor])
+                del sample
+                triangles.write(cursor, faces)
                 measured=time.perf_counter()
                 track.record(cursor,graph)
                 if camera_track:
@@ -120,6 +128,7 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
                 timings['mesh']+=measured-evaluated
                 timings['pose_camera']+=time.perf_counter()-measured
                 cursor += 1
+            triangles.flush()
             if stream and not prefix and 90<=cursor<=end:
                 prefix=cursor
                 track.save(out,prefix=prefix)
@@ -128,28 +137,51 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
                 progress(cursor,end+1)
             if cursor <= end:
                 yielded=time.perf_counter()
-                return .015
+                timings['requested_wait']+=wait_ms/1000.
+                return wait_ms/1000.
             xyz.flush()
-            triangles.flush()
+            xyz=None
+            triangles.close()
+            meta.update(changed_face_frames=triangles.changed)
             if track:
                 track.save(out,weights=not prefix)
             if camera_track:
                 camera_track.save(out)
             status('complete', seconds=time.perf_counter()-t0, samples=cursor,timings=timings)
-        except Exception:
-            status('failed', error=traceback.format_exc(), samples=cursor)
+        except Exception as exc:
+            if stage: stage.release_capture=None
+            triangles.close()
+            xyz=triangles=None
+            if isinstance(exc,InterruptedError):
+                status('cancelled', samples=cursor)
+            else:
+                status('failed', error=traceback.format_exc(), samples=cursor)
             restore()
             if on_finish:
                 on_finish(meta.copy())
                 return None
             raise
+        if stage: stage.release_capture=None
         restore()
         if on_finish:
             on_finish(meta.copy())
         return None
 
+    def interrupt():
+        nonlocal xyz,triangles
+        if bpy.app.timers.is_registered(tick):
+            bpy.app.timers.unregister(tick)
+        if triangles is not None:
+            triangles.close()
+        xyz=triangles=None
+        try:
+            status('cancelled',samples=cursor)
+        except OSError:
+            pass
+
     if end:
-        bpy.app.timers.register(tick, first_interval=.05)
+        if stage: stage.release_capture=interrupt
+        bpy.app.timers.register(tick, first_interval=0.)
     else:
         tick()
     return baseline

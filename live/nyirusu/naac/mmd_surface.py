@@ -5,7 +5,7 @@ constrain the geometry. No project paths, object names, or vertex indices.
 """
 import re
 import unicodedata
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 import numpy as np
 
@@ -19,108 +19,87 @@ def normal(name):
     return re.sub(r"[\s_.\-:]+", "", unicodedata.normalize("NFKC", str(name or ""))).casefold()
 
 
-def _names(item, attr):
-    # mmd_tools RNA, its saved ID properties if the add-on is unavailable,
-    # custom importer properties, then Blender's own name.
-    out = []
-    for data in (getattr(item, attr, None), item.get(attr), item):
-        if data is None:
-            continue
-        for key in ("name_j", "mmd_name_j", attr + ".name_j", "name_e"):
-            val = getattr(data, key, None) or (data.get(key) if hasattr(data, "get") else None)
-            if val and val not in out:
-                out.append(val)
-    if item.name not in out:
-        out.append(item.name)
-    return out
+def mmd_ready():
+    import bpy
+    return hasattr(bpy.types.PoseBone, 'mmd_bone')
 
 
-def region(name):
-    n = normal(name)
-    if n in ("頭", "首", "首根元", "头", "颈", "脖子", "头部", "head", "neck"):
-        return "Head"
-    if re.fullmatch(r"(上半身|上半身先|胸|脊柱|脊椎|躯干|spine|chest|upperchest)\d*", n):
-        return "Torso"
-    if n in ("腰", "下半身", "骨盆", "胯", "hips", "hip", "pelvis"):
-        return "Hip"
-    if n[:1] in ("左", "右"):
-        side, b = ("L" if n[0] == "左" else "R"), n[1:]
-        for pattern, role in (
-            (r"(肩[pc]?|肩膀|手臂|大臂|腕|腕[捩ねじ]+[0-9]*|二の腕|上腕)", "Arm"),
-            (r"(ひじ|肘|前腕|小臂|前臂|手[捩ねじ]+\d*)", "Fore"),
-            (r"(手首|手先|手|手腕|手掌|(?:親|人差し?|人|中|薬|小)指\d*先?)", "Hand"),
-            (r"(足|太もも|大腿)d?", "Thigh"),
-            (r"(ひざ|膝|膝盖|小腿|すね|脛)d?", "Shin"),
-            (r"(脚|脚踝|脚尖|足首d?|足先(?:ex)?|つま先|爪先|足指.*)", "Foot"),
-        ):
-            if re.fullmatch(pattern, b):
-                return side + role
+def pmx_name(bone):
+    """Read only the PMX identity registered by MMD Tools."""
+    data = getattr(bone, 'mmd_bone', None)
+    if data is None:
+        raise ValueError('请先启用 MMD Tools，再选择 PMX 角色')
+    return data.name_j.strip()
+
+
+def region(name_j):
+    """Anatomical regions of PMX deform bones, independent of Blender names."""
+    name = unicodedata.normalize('NFKC',name_j).strip()
+    if name in ('頭', '首', '首根元'):
+        return 'Head'
+    if re.fullmatch(r'上半身(?:先|[0-9]+)?|胸', name):
+        return 'Torso'
+    if name in ('腰', '下半身'):
+        return 'Hip'
+    if not name.startswith(('左','右')):
         return None
-    side = ""
-    for marker, value in (("left", "L"), ("right", "R")):
-        if n.startswith(marker):
-            n, side = n[len(marker):], value
-            break
-    if not side and n.startswith(("l","r")) and re.match(r"^[lr](?:arm|upperarm|forearm|hand|wrist|leg|thigh|knee|ankle|foot|shoulder|elbow|toe)", n):
-        side, n = n[0].upper(), n[1:]
-    if not side and n.endswith(("l", "r")):
-        side, n = n[-1].upper(), n[:-1]
-    if side:
-        for pattern, role in (
-            (r"(shoulder|clavicle|upperarm|arm|sleevearm|armtwist|shoulderarc|shouldercancel)\d*", "Arm"),
-            (r"(forearm|lowerarm|elbow|wristtwist|elbowarc)\d*", "Fore"),
-            (r"(wrist|wristarc|hand|thumb(?:arc)?|(?:little|ring|middle|index|pinky)(?:finger)?(?:arc)?)\d*", "Hand"),
-            (r"(thigh|upperleg|upleg)", "Thigh"),
-            (r"(knee|shin|leg|lowerleg|kneearc|calf)", "Shin"),
-            (r"(ankle|anklearc|foot|toe|toes|toebase)\d*", "Foot"),
-        ):
-            if re.fullmatch(pattern, n):
-                return side + role
+    side = 'L' if name[0]=='左' else 'R'
+    for pattern, role in (
+            (r'肩[PC]?|腕|腕捩[0-9]*', 'Arm'),
+            (r'ひじ|手捩[0-9]*', 'Fore'),
+            (r'手首|手先|(?:親|人|中|薬|小)指[0-9]*先?', 'Hand'),
+            (r'足D?', 'Thigh'),
+            (r'ひざD?', 'Shin'),
+            (r'足首D?|足先(?:EX)?|つま先|足指.*', 'Foot')):
+        if re.fullmatch(pattern, name[1:]):
+            return side+role
     return None
 
 
 def bone_map(rig):
     roles, keys = {}, {}
+    joints = defaultdict(set)
     for bone in rig.pose.bones:
         if not bone.bone.use_deform:
             continue
-        for alias in _names(bone, "mmd_bone"):
-            value = region(alias)
-            if value is not None:
-                roles[bone.name] = value
-                keys[bone.name] = alias
-                break
-    # Only unnamed deformation helpers in a known limb chain can inherit.
+        original = pmx_name(bone)
+        value = region(original)
+        if value is not None:
+            roles[bone.name] = value
+            keys[bone.name] = original
+            joints[tuple(bone.bone.head_local)].add(value)
+    # Only for weighting the selected skin. Helpers sharing one anatomical
+    # joint contribute to that joint. Otherwise follow the actual parent chain.
+    # No helper acquires a control identity or a synthesized PMX name.
+    direct = roles.copy()
     for bone in rig.pose.bones:
-        if bone.name in roles or not bone.bone.use_deform:
+        if not bone.bone.use_deform or bone.name in direct:
             continue
-        if not re.search(r"twist|roll|arc|bend|deform|捩|補助", bone.name, re.I):
-            continue
-        parent = bone.parent
-        while parent:
-            if parent.name in roles:
-                roles[bone.name] = roles[parent.name]
-                keys[bone.name] = keys[parent.name]
-                break
-            parent = parent.parent
+        matches = joints.get(tuple(bone.bone.head_local), ())
+        if len(matches)==1:
+            value = next(iter(matches))
+        else:
+            parent = bone.parent
+            while parent and parent.name not in direct:
+                parent = parent.parent
+            if not parent:
+                continue
+            value = direct[parent.name]
+        roles[bone.name] = value
+        keys[bone.name] = pmx_name(bone)
     return roles, keys
 
 
 def character_rig(scene, obj):
-    """Stop as soon as the two required deform roles are known."""
-    if not obj or obj.type!='ARMATURE' or not obj.pose or scene.objects.get(obj.name)!=obj:
+    if (not obj or obj.type!='ARMATURE' or not obj.pose or
+            scene.objects.get(obj.name)!=obj or not mmd_ready()):
         return False
-    missing={'Hip','Torso'}
+    missing={'上半身', '下半身'}
     for pb in obj.pose.bones:
-        if not pb.bone.use_deform:
-            continue
-        for name in _names(pb,'mmd_bone'):
-            role=region(name)
-            if role:
-                missing.discard(role)
-                break
-        if not missing:
-            return True
+        if pb.bone.use_deform:
+            missing.discard(pmx_name(pb))
+            if not missing:
+                return True
     return False
 
 
@@ -130,12 +109,14 @@ def rig_choices(scene):
 
 def find_rig(context,choices=None):
     scene=context.scene
+    if not mmd_ready():
+        raise ValueError('请先启用 MMD Tools，再选择 PMX 角色')
     if choices is None:
         choices=rig_choices(scene)
     if len(choices)==1:
         return choices[0]
     if not choices:
-        raise ValueError("未找到 MMD 角色骨架")
+        raise ValueError("未找到 MMD 角色骨架，请核对 MMD Tools 的上半身和下半身原名")
     selected=getattr(scene,'live_nyirusu_naac_target',None)
     if selected not in choices:
         raise ValueError("多个角色，请在面板选择骨架")
@@ -156,17 +137,9 @@ def skin_label(name):
 
 
 def skin_material(material):
-    # An English translation such as "Body" may be shared by many slots.
-    # Only consider the primary PMX label or, if absent, the actual slot name.
     if not material:
         return False
-    for data in (getattr(material, "mmd_material", None), material.get("mmd_material"), material):
-        if data is not None:
-            for key in ("name_j", "mmd_name_j", "mmd_material.name_j"):
-                val = getattr(data, key, None) or (data.get(key) if hasattr(data, "get") else None)
-                if val and str(val).strip():
-                    return skin_label(val)
-    return skin_label(material.name)
+    return skin_label(material.mmd_material.name_j.strip() or material.name)
 
 
 def _scope_for(context, rig, scope):
@@ -289,21 +262,25 @@ def _mesh_roles(o, tri, used, mapping, aliases):
     return role, sources
 
 
-def _triangle_attributes(mesh):
-    """Read the two evaluated Blender attributes only when every face is a triangle."""
+def _triangle_attributes(mesh, buffers=None):
+    """Read evaluated corner and polygon attributes without per-triangle RNA lookups."""
     count = len(mesh.polygons)
-    attrs = getattr(mesh, 'attributes', None)
-    if attrs is None or not count or len(mesh.loops) != 3 * count:
+    attrs = mesh.attributes
+    if not count:
         return None
     corners = attrs.get('.corner_vert')
     materials = attrs.get('material_index')
     if (corners is None or corners.domain != 'CORNER' or corners.data_type != 'INT'
-            or len(corners.data) != 3 * count or materials is None
+            or len(corners.data) != len(mesh.loops) or materials is None
             or materials.domain != 'FACE' or materials.data_type != 'INT'
             or len(materials.data) != count):
         return None
     try:
-        return field(corners.data, 'value'), field(materials.data, 'value')
+        if buffers is None:
+            return field(corners.data, 'value'), field(materials.data, 'value')
+        corners.data.foreach_get('value', buffers[0])
+        materials.data.foreach_get('value', buffers[1])
+        return buffers
     except (AttributeError, TypeError, RuntimeError):
         # Fall back to Blender's triangle API if a layer cannot be read in bulk.
         return None
@@ -320,12 +297,39 @@ class _MeshLayout:
         self.materials = field(mesh.loop_triangles, 'material_index')
         # Check the actual evaluated order once per object. A material slot
         # or triangle ID must mean the same thing in every frame of the report.
+        self.polygon_count = len(mesh.polygons)
+        self.fixed = (len(self.corners) == 3 * self.polygon_count
+                      and np.array_equal(self.polygons, np.arange(self.polygon_count, dtype=np.int32))
+                      and np.array_equal(self.corners.reshape(-1, 3), faces))
         bulk = _triangle_attributes(mesh)
-        self.direct = (bulk is not None
-                       and np.array_equal(self.polygons, np.arange(len(mesh.polygons), dtype=np.int32))
-                       and np.array_equal(self.corners, bulk[0])
-                       and np.array_equal(faces, bulk[0].reshape(-1, 3))
-                       and np.array_equal(self.materials, bulk[1]))
+        if (bulk is not None and np.array_equal(self.corners, bulk[0])
+                and np.array_equal(self.materials, bulk[1][self.polygons])):
+            self.buffers = bulk
+        else:
+            self.buffers = None
+        self.direct = self.fixed and self.buffers is not None
+        self.coords = np.empty(3 * self.vertices, np.float32)
+        self.poly_ids = np.empty_like(self.polygons)
+        self.tri_loops = np.empty_like(faces)
+        self.loop_access = False
+        if self.buffers is not None and not self.fixed:
+            try:
+                mesh.loop_triangles.foreach_get('loops', self.tri_loops.ravel())
+                self.loop_access = np.array_equal(self.corners[self.tri_loops], faces)
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+
+    def coordinates(self, mesh):
+        attr = mesh.attributes.get('position')
+        if (attr and attr.domain == 'POINT' and attr.data_type == 'FLOAT_VECTOR'
+                and len(attr.data) == self.vertices):
+            try:
+                attr.data.foreach_get('vector', self.coords)
+                return self.coords.reshape(-1, 3)
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        mesh.vertices.foreach_get('co', self.coords)
+        return self.coords.reshape(-1, 3)
 
     def triangles(self, ob):
         mesh = ob.data
@@ -333,26 +337,41 @@ class _MeshLayout:
         if (len(mesh.vertices) != self.vertices or len(mesh.loops) != len(self.corners)
                 or tuple(slot.name for slot in ob.material_slots) != self.slots):
             raise RuntimeError(error)
-        bulk = _triangle_attributes(mesh) if self.direct else None
-        if bulk is not None:
+        if len(mesh.polygons) != self.polygon_count:
+            raise RuntimeError(error)
+        bulk = _triangle_attributes(mesh, self.buffers) if self.buffers is not None else None
+        if self.direct and bulk is not None:
             corners, materials = bulk
             faces = corners.reshape(-1, 3)
         else:
             # A quad or n-gon can change its diagonal as the pose changes.
             tr = mesh.loop_triangles
-            if not np.array_equal(field(tr, 'polygon_index'), self.polygons):
+            if len(tr) != len(self.polygons):
                 raise RuntimeError(error)
-            corners = field(mesh.loops, 'vertex_index')
-            materials = field(tr, 'material_index')
-            faces = field(tr, 'vertices', 3)
+            tr.foreach_get('polygon_index', self.poly_ids)
+            if not np.array_equal(self.poly_ids, self.polygons):
+                raise RuntimeError(error)
+            if bulk is None:
+                corners = field(mesh.loops, 'vertex_index')
+                materials = field(tr, 'material_index')
+            else:
+                corners, by_polygon = bulk
+                materials = by_polygon[self.poly_ids]
+            if self.loop_access:
+                tr.foreach_get('loops', self.tri_loops.ravel())
+                faces = corners[self.tri_loops]
+            else:
+                faces = field(tr, 'vertices', 3)
         if not np.array_equal(corners, self.corners) or not np.array_equal(materials, self.materials):
+            raise RuntimeError(error)
+        if self.fixed and bulk is None and not np.array_equal(faces, self.corners.reshape(-1, 3)):
             raise RuntimeError(error)
         return faces
 
 
 class BodySurface:
     """Construct the selection once at the neutral frame. Keep it fixed during motion."""
-    def __init__(self, context, rig=None, *, scope=None, allow_partial=False):
+    def __init__(self, context, rig=None, *, scope=None):
         self.rig = rig or find_rig(context)
         self.scale = float(context.scene.unit_settings.scale_length) * 1000.
         self.parts = []
@@ -425,8 +444,7 @@ class BodySurface:
             regions_all.extend(role)
             self.sources.update(src)
         missing = set(CN) - set(regions_all)
-        self.missing = sorted(missing)
-        if not regions_all or (missing and not allow_partial):
+        if missing:
             raise ValueError("未识别完整人台。可指定 CollisionBody 顶点组或 BodyCollisionScope。缺少 " +
                              "、".join(CN[x] for x in sorted(missing)))
         self.objects = np.array(objects)
@@ -435,13 +453,28 @@ class BodySurface:
         self.regions = np.array(regions_all)
         self.xyz, self.faces = np.vstack(positions), np.vstack(triangles)
 
-    def read(self, graph):
-        p, f = [], []
+        self.fixed = all(part[1].fixed for part in self.parts)
+        self._triangles = None if self.fixed else np.empty_like(self.faces)
+
+    def read(self, graph, out=None):
+        """Fill the caller's frame buffer and validate the entire evaluated layout."""
+        xyz = np.empty_like(self.xyz) if out is None else out
+        faces = self.faces if self.fixed else self._triangles
+        start = first = 0
         for obj, layout, ids, used, remap in self.parts:
             ev = obj.evaluated_get(graph)
-            tris = remap[layout.triangles(ev)[ids]]
-            if (tris < 0).any():
-                raise RuntimeError(f"{obj.name} 主体顶点映射发生变化")
-            p.append(world_mm(ev, used, self.scale))
-            f.append(tris)
-        return np.vstack(p), np.vstack(f)
+            evaluated = layout.triangles(ev)
+            if not self.fixed:
+                tris = remap[evaluated[ids]]
+                if (tris < 0).any():
+                    raise RuntimeError(f"{obj.name} 主体顶点映射发生变化")
+                faces[first:first + len(ids)] = tris
+            points = layout.coordinates(ev.data)[used].astype(np.float64)
+            mat = np.asarray(ev.matrix_world, dtype=np.float64)
+            dst = xyz[start:start + len(used)]
+            np.matmul(points, mat[:3, :3].T, out=dst)
+            dst += mat[:3, 3]
+            dst *= self.scale
+            start += len(used)
+            first += len(ids)
+        return xyz, faces if self.fixed or out is not None else faces.copy()

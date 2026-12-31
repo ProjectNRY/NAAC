@@ -1,4 +1,4 @@
-name: Build and release Blender add-on
+name: Build and release NAAC-Plugin and NAAC-Solver
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  native:
     strategy:
       fail-fast: false
       matrix:
@@ -30,24 +30,55 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
-      - name: Compile native library and package Blender add-on
+      - name: Compile NAAC-Solver
+        run: python tools/build.py --native-only
+      - name: Check native ABI
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            python tools/build.py --tag $env:GITHUB_REF_NAME
-          } else {
-            python tools/build.py
-          }
+          Copy-Item -Path 'build/native/NAACSolver.*' -Destination 'private/NAAC-Solver/naac_solver/'
+          python -I -B private/NAAC-Solver/NAACSolver.py check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: N-MMDAutoAntiClipping-${{ matrix.platform }}
-          path: dist/N-MMDAutoAntiClipping-*-${{ matrix.platform }}.zip*
+          name: native-${{ matrix.platform }}
+          path: build/native/NAACSolver.*
+          if-no-files-found: error
+
+  package:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: build/native
+      - name: Package NAAC-Plugin and NAAC-Solver
+        run: |
+          args=(--native-dir build/native)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          python tools/build.py "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: NAAC
+          path: |
+            dist/NAAC-Plugin-*.zip*
+            dist/NAAC-Solver-*.zip*
           if-no-files-found: error
           compression-level: 0
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -55,18 +86,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: N-MMDAutoAntiClipping-*
-          merge-multiple: true
+          name: NAAC
           path: dist
-      - name: Publish Blender add-on
+      - name: Publish NAAC
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prefix="N-MMDAutoAntiClipping-${GITHUB_REF_NAME#v}"
-          assets=("$prefix-windows-x64.zip" "$prefix-linux-x64.zip")
+          version="${GITHUB_REF_NAME#v}"
+          assets=("NAAC-Plugin-$version.zip" "NAAC-Solver-$version.zip")
           sha256sum --check "${assets[@]/%/.sha256}"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "N-MMDAutoAntiClipping $GITHUB_REF_NAME" \
-            --notes "在 Blender 中从磁盘安装对应平台的 ZIP。每个包均含原生求解库、对应源码和构建脚本。GPL-3.0-or-later。" \
+            --title "NAAC $GITHUB_REF_NAME" \
+            --notes "在 Blender 从磁盘安装并启用 NAAC-Plugin。精确检测和修复请解压 NAAC-Solver，选择 NAACSolver.py。同一组安装包支持 Windows x64 和 Linux x86_64。NAAC-Plugin 和共享文件 naac_frames.py 采用 GPL-3.0-or-later。NAAC-Solver 采用 NGPLv3，分享输出作品时须署名，向企业销售软件或企业商用须另行授权。两包均含对应源码。" \
             "${assets[@]}" "${assets[@]/%/.sha256}"
