@@ -12,15 +12,15 @@ Each release provides two cross-platform ZIP packages shared by Windows x64 and 
 
 | Package | Contents |
 | --- | --- |
-| `NAAC-Plugin-0.9.1.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
-| `NAAC-Solver-0.9.1.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
+| `NAAC-Plugin-0.9.2.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
+| `NAAC-Solver-0.9.2.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
 
 ### Installation Steps
 
 1. In Blender 4.4 or newer, install and enable **MMD Tools**.
-2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.1.zip`, and enable the add-on.
+2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.2.zip`, and enable the add-on.
    - With only NAAC-Plugin installed, you can check body scope, export captures, and reconstruct actions from existing reports under **Tools** (`工具`).
-3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.1.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
+3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.2.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
 4. In either the add-on preferences or the sidebar's **Solver** (`求解器`) field, select `NAACSolver.py`. The solver automatically loads `NAACSolver.dll` on Windows or `NAACSolver.so` on Linux using Blender's bundled Python and NumPy.
 
 If your installation package already bundles `live_nyirusu_naac/NAACSolver/NAACSolver.py` (for example, a merged package built with `tools/merge.py`), skip steps 3–4 and leave the solver path empty for automatic detection. A manually configured path always takes precedence; clearing it restores automatic lookup.

@@ -12,7 +12,7 @@ python -I -B NAACSolver.py --protocol 3 <命令>
 
 ### 子命令
 
-- **`check`**：以 JSON 格式输出程序版本、文件协议版本及原生动态库 ABI 版本（0.9.1 使用协议 `3` 与 ABI `4`）。
+- **`check`**：以 JSON 格式输出程序版本、文件协议版本及原生动态库 ABI 版本（0.9.2 使用协议 `3` 与 ABI `4`）。
 - **`skin-check <采样目录> [--candidate <候选采样目录>]`**：将 CPU 线性蒙皮估算结果与 Blender 实际求值网格进行对照。默认从 F0 推算全部帧；指定 `--candidate` 时，则由原动作各帧推算同帧的候选网格。输出均方根误差与峰值误差（毫米）、未绑定顶点数、形变限制及单帧估算耗时。该命令为只读评估工具。
 - **`inspect <Frame.npz> <Frame.json>`**：读取 F0 及可选的当前姿态，将相交面与近距分组写入 `Frame.json`。必须提供 `positions`、`faces`、`weld`、`regions`、`objects` 与 `triangle_ids`；双帧检查时还须提供 `frame`、`subframe`、`scale`、`bones`、`aliases`、`control_roles`、`parents`、`pose` 与 `basis`。
 - **`analyze <采样目录> [--motion-start 1]`**：针对已完成的采样目录生成 `Recheck/` 复查表格。可选参数包括 `--save-hits`、`--spacing 1.35`、`--threshold 0`、`--workers 6`，无骨架数据时可附加 `--no-priority`。

@@ -1,4 +1,4 @@
-# NAAC-Solver 0.9.1
+# NAAC-Solver 0.9.2
 
 English | [简体中文](README.zh-CN.md)
 
@@ -18,7 +18,7 @@ To package both platform libraries into one cross-platform `NAAC-Solver` ZIP, ru
 
 ## Using with Blender (`NAAC-Plugin`)
 
-Extract `NAAC-Solver-0.9.1.zip` to a dedicated directory while keeping the `NAACSolver` folder intact, then select `NAACSolver.py` in the matching version of NAAC-Plugin. If the solver is already located at `live_nyirusu_naac/NAACSolver/`, leave the solver path blank for automatic discovery. The solver runs on Blender's bundled Python and NumPy and automatically loads `NAACSolver.dll` (Windows) or `NAACSolver.so` (Linux).
+Extract `NAAC-Solver-0.9.2.zip` to a dedicated directory while keeping the `NAACSolver` folder intact, then select `NAACSolver.py` in the matching version of NAAC-Plugin. If the solver is already located at `live_nyirusu_naac/NAACSolver/`, leave the solver path blank for automatic discovery. The solver runs on Blender's bundled Python and NumPy and automatically loads `NAACSolver.dll` (Windows) or `NAACSolver.so` (Linux).
 
 ## Standalone CLI
 

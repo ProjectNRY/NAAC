@@ -2,7 +2,7 @@
 
 English | [简体中文](Reference.zh-CN.md)
 
-This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.1.
+This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.2.
 
 ## Module and Operator Naming
 

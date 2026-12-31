@@ -10,15 +10,15 @@ NAAC 用于在 Blender 4.4 及以上版本中检测和修复 MMD（PMX）角色�
 
 | 产品 | 安装包 | 功能范围 |
 | --- | --- | --- |
-| NAAC-Plugin | `NAAC-Plugin-0.9.1.zip` | Blender 侧栏面板、主体范围检查、逐帧采样、动作写回与报告重建 |
-| NAAC-Solver | `NAAC-Solver-0.9.1.zip` | 精确碰撞检测、动作求解与离线对比报告生成 |
+| NAAC-Plugin | `NAAC-Plugin-0.9.2.zip` | Blender 侧栏面板、主体范围检查、逐帧采样、动作写回与报告重建 |
+| NAAC-Solver | `NAAC-Solver-0.9.2.zip` | 精确碰撞检测、动作求解与离线对比报告生成 |
 
 ### 安装步骤
 
 1. 在 Blender 4.4 或更新版本中安装并启用 **MMD Tools**。
-2. 打开「偏好设置 → 插件 → 从磁盘安装」，选择 `NAAC-Plugin-0.9.1.zip` 并启用插件。
+2. 打开「偏好设置 → 插件 → 从磁盘安装」，选择 `NAAC-Plugin-0.9.2.zip` 并启用插件。
    - 仅安装 NAAC-Plugin 时，即可在「工具」栏中执行主体范围检查、导出采样数据以及从已有报告重建动作。
-3. 如需启用精确碰撞检测与自动修复，请将同版本的 `NAAC-Solver-0.9.1.zip` 解压至独立目录，并保持完整的 `NAACSolver` 文件夹结构不变。
+3. 如需启用精确碰撞检测与自动修复，请将同版本的 `NAAC-Solver-0.9.2.zip` 解压至独立目录，并保持完整的 `NAACSolver` 文件夹结构不变。
 4. 在插件偏好设置或侧栏的「求解器」选项中，选择该目录下的 `NAACSolver.py`。程序会使用 Blender 自带的 Python 与 NumPy 运行，并根据操作系统自动加载 `NAACSolver.dll`（Windows）或 `NAACSolver.so`（Linux）。
 
 如果安装包中已内嵌 `live_nyirusu_naac/NAACSolver/NAACSolver.py`（例如通过 `tools/merge.py` 合并而成的单文件包），则可跳过第 3、4 步，保持求解器路径为空即可自动识别。手动指定的路径优先级更高；清空该路径后将恢复自动查找。
