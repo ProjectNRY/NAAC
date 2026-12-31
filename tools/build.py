@@ -1,16 +1,32 @@
 """Build NAAC-Plugin and NAAC-Solver for Windows x64 and Linux x86_64."""
 import argparse
 import ast
+from contextlib import contextmanager
 from hashlib import sha256
 from importlib.util import find_spec
 import os
 from pathlib import Path
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import zipfile
+
+
+@contextmanager
+def staging(parent):
+    """Create a staging directory with normal inherited permissions.
+
+    tempfile.mkdtemp() applies a restricted DACL on Windows, and an atomic
+    replace would carry that ACL onto the release archive.
+    """
+    path = parent / f".staging-{os.getpid()}-{secrets.token_hex(6)}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,8 +121,8 @@ def windows_zig():
 
 
 def package(output, prefix, files, loader=None):
-    with tempfile.TemporaryDirectory(dir=DIST) as temp:
-        pending = Path(temp) / output.name
+    with staging(DIST) as temp:
+        pending = temp / output.name
         with zipfile.ZipFile(pending, "w") as archive:
             archive.mkdir(prefix + "/")
             if loader:
@@ -158,7 +174,7 @@ def main():
     DIST.mkdir(exist_ok=True)
     loader = (ROOT / "tools/blender_entry.py").read_text(encoding="utf-8")
     loader += f"\n\nbl_info = {info!r}\n\n"
-    with tempfile.TemporaryDirectory(dir=DIST) as temp:
+    with staging(DIST) as temp:
         native = args.native_dir
         if not args.addon_only and native is None:
             if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
@@ -166,7 +182,7 @@ def main():
             zig = args.linux_zig or windows_zig()
             if not zig or not zig.is_file():
                 parser.error("Install ziglang==0.14.1, supply --linux-zig, or use --native-dir with both libraries.")
-            native = Path(temp)
+            native = temp
             compile_library(PLATFORMS["win32"][0], native)
             compile_linux(zig, native)
         if native:

@@ -1,11 +1,24 @@
 """将两个同版本发布包合成可从 Blender 磁盘安装的 ZIP。用法：python tools/merge.py"""
 import argparse
 import ast
+from contextlib import contextmanager
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
+import secrets
+import shutil
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
+
+
+@contextmanager
+def staging(parent):
+    path = parent / f".staging-{os.getpid()}-{secrets.token_hex(6)}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 ADDON = "live_nyirusu_naac/"
@@ -72,8 +85,8 @@ def merge(folder, version):
 
     output = folder / "full" / f"NAAC-Full-{version}.zip"
     output.parent.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=output.parent) as temp:
-        pending = Path(temp) / output.name
+    with staging(output.parent) as temp:
+        pending = temp / output.name
         with ZipFile(pending, "w") as archive:
             archive.mkdir(ADDON)
             archive.mkdir(ADDON + SOLVER)
