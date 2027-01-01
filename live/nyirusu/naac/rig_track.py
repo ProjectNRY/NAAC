@@ -27,6 +27,7 @@ class RigTrack:
         indices={name:i for i,name in enumerate(self.names)}
         self.parents=np.asarray([indices.get(b.parent.name,-1) if b.parent else -1 for b in bones],int)
         self.rest=np.array([b.bone.matrix_local[:] for b in bones],float)
+        self.bone_lengths=np.array([b.bone.length for b in bones],float)
         self.roles=np.array([roles.get(n,'') for n in self.names])
         self.pose=np.empty((frames,len(bones),4,4),np.float64)
         self.basis=np.empty_like(self.pose)
@@ -78,6 +79,7 @@ class RigTrack:
             raise ValueError('缺少变形权重')
         if weights:
             np.savez_compressed(directory/'Weights.npz',weights=self.weights,rest=self.rest,
+                                bone_lengths=self.bone_lengths,
                                 bones=self.names,aliases=self.aliases,control_roles=self.control_roles,parents=self.parents,
                                 world=self.world,roles=self.roles,scale=self.obj.scale,deform=self.deform,
                                 skin_limits=np.asarray(sorted(self.skin_limits),dtype='U'))

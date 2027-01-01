@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-NGPL-3.0
 cmake_minimum_required(VERSION 3.21)
-project(NAAC-Solver VERSION 0.9.5 LANGUAGES CXX)
+project(NAAC-Solver VERSION 0.9.7 LANGUAGES CXX)
+find_package(Threads REQUIRED)
 
 add_library(naac SHARED
     native/Contact.cpp
@@ -10,6 +11,7 @@ add_library(naac SHARED
     native/Separation.cpp
 )
 target_compile_features(naac PRIVATE cxx_std_17)
+target_link_libraries(naac PRIVATE Threads::Threads)
 set_target_properties(naac PROPERTIES
     OUTPUT_NAME "NAACSolver"
     PREFIX ""

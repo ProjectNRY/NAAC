@@ -57,7 +57,7 @@ def check():
         meta = json.loads(invoke(program, 'check'))
     except (OSError, ValueError, RuntimeError) as exc:
         raise SolverUnavailable(f"NAAC-Solver 不可用，{exc}") from exc
-    if meta != dict(version=VERSION, protocol=PROTOCOL, abi=4):
+    if meta != dict(version=VERSION, protocol=PROTOCOL, abi=5):
         raise SolverUnavailable(f'请使用与插件匹配的 NAAC-Solver {VERSION}')
     return program
 

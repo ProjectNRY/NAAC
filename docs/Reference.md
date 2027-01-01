@@ -2,7 +2,7 @@
 
 English | [简体中文](Reference.zh-CN.md)
 
-This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.5.
+This document describes the architecture, algorithms, Python API, body-scope rules, and measurement semantics of NAAC 0.9.7.
 
 ## Module and Operator Naming
 
@@ -14,7 +14,7 @@ The Python package `live.nyirusu.naac` is structured as a namespace package. Its
 
 The [Blender add-on](../live/nyirusu/naac/__init__.py) handles [body surface identification](../live/nyirusu/naac/mmd_surface.py), [per-frame sampling](../live/nyirusu/naac/capture.py), [action write-back](../live/nyirusu/naac/action_edit.py), and [Workbench playback rendering](../live/nyirusu/naac/workbench.py).
 
-The [temporary staging scene](../live/nyirusu/naac/stage.py) creates a full duplicate of the current scene in the foreground window, isolates rigid-body physics and unrelated meshes inside the duplicate, and removes all datablocks created by the job upon completion or cancellation. Keep the temporary scene open during sampling, review, and playback without saving it, editing actions, or moving the playhead. Automatic action application runs only after archiving, full-range review, and action fingerprint checks all succeed. In `Action.json`, `action` records the original action name, `backup_name` and `applied_name` record the scene action names after first application, and `archive` records the names stored inside `Actions.blend`.
+The [temporary staging scene](../live/nyirusu/naac/stage.py) duplicates the active scene in the foreground window and isolates physics and unrelated meshes according to the task settings. Keep playback paused and avoid editing or switching the staging scene. Background mode releases the copy after action archiving. Workbench releases it after drawing. Automatic application checks the scene, rig, slot and action fingerprints. If you resume playback or change scenes during output, the archive remains available for manual application. In `Action.json`, `action` records the original action name, `backup_name` and `applied_name` record the scene action names after first application, and `archive` records the names stored inside `Actions.blend`.
 
 ### Solver Bridge and Discovery
 
@@ -34,7 +34,7 @@ NAAC-Solver performs contact detection, penetration-area measurement, motion pla
 
 - Each worker thread maintains its own reusable BVH, refitting bounding boxes to current-frame vertices and rebuilding the tree whenever topology changes or tree quality degrades.
 - During interior testing, if a sample point is equidistant from a real skin triangle and a temporary closure-cap face under a refitted BVH, the worker lazily rebuilds the BVH so tie-breaking matches the exact order of a full rebuild.
-- Report playback prefers Blender's Workbench renderer and falls back to the CPU software preview renderer when needed. System FFmpeg is used for frame compression if available; otherwise frames are encoded as PNG.
+- Default playback uses the captured meshes and final camera framing in a background process. Up to six threads render frames in parallel and the writer emits them in order. Optional Workbench mode reuses the temporary mesh and offscreen target and falls back to the background renderer on failure. FFmpeg compresses frames when available, with PNG as a fallback.
 
 ## Finger Pose Protection
 
@@ -83,6 +83,14 @@ Shoulder, upper arm, elbow, wrist, and available leg FK or foot IK control bones
 
 Each pass jointly estimates rotations and translations on both colliding sides while bounding cumulative drift, velocity change, and acceleration relative to the original action. Sustained crossings attempt a consistent bypass direction. Later passes incorporate blended-weight shoulder roots, whole-hand geometry, and real contact surface normals. The solver adjusts existing keyframes and handles first, inserting new keyframes only where interpolation deviation remains substantial. After writing edits to a copy of the action, Blender re-evaluates the full sequence and re-verifies every integer frame from F0 to the scene end frame across all body regions and adjacent keyframe intervals. The final pass that completes full-range verification is adopted. Simplified proxy shapes are used strictly for generating proposals; NAAC never installs skin modifiers or invokes cloth solvers.
 
+### Original motion warm-up and separation direction
+
+The solver prepares its reference once after the complete pass-zero capture arrives. For VMD, it estimates the starting frame and linear time scale from key times and joint rotation amplitudes, then applies the per-channel Bézier curves and spherical quaternion interpolation. The statistics start frame has no effect on alignment. With the original PMX, evaluation follows bone parents and append transforms and approximates standard two-link leg IK. Custom IK, physics, bone morphs and nonlinear retiming may cause differences from the author's pose.
+
+Without PMX, a manual selection uses one reference skeleton and Auto uses all eight. Without VMD, warm-up transfers evaluated Blender bone orientations to those skeletons. Rest distance from the hip midpoint to the neck sets the length scale. Relative positions are compared in the chest frame, with per-axis confidence derived from agreement between templates and neighbouring frames. For hands near the torso the reference point lies on the spine near the height of the hand.
+
+Each pass reads the frozen direction tracks from `0/Reference.npz`. Only actionable penetrations between independent body chains receive guidance. The native kernel finds a geometric separating plane first, then gives a bounded preference to candidates pointing toward the reference. The actual geometry still determines the reported gap and support points. F0, frames outside the repair range and frames outside the aligned VMD receive no direct guidance.
+
 ## Python API
 
 ### Full and Custom-Range Repair
@@ -97,10 +105,14 @@ repair.start(
     directory,
     iterations=3,
     motion_start=1,
+    source_vmd='',
+    source_pmx='',
+    source_profile='AUTO',
     auto_apply=True,
     disable_rigid_body=True,
     mute_other_meshes=True,
-    sample_wait_ms=50,
+    sample_wait_ms=0,
+    report_renderer='NATIVE',  # or 'WORKBENCH'
 )
 
 # Custom inclusive range (pass identical values to repair a single frame)
@@ -108,9 +120,11 @@ repair.start(bpy.context, directory, repair_start=620, repair_end=621)
 ```
 
 - `directory` must be a new or empty directory.
+- `source_pmx` requires `source_vmd`. Leave both empty for the Blender action. Without PMX, `source_profile` accepts `AUTO`, `Kid`, `Girl`, `Maid`, `Miss`, `Lady`, `Boy`, `Lad`, or `Male`. Scan-only jobs skip warm-up.
 - Omitting `repair_start` and `repair_end` repairs F1 through the scene end frame; F0 is always protected.
-- During custom-range runs, every pass generates non-zero edits only inside the selected range and preserves keyframes and left/right handles outside the range. Verification compares Blender's evaluated bone matrices, body vertices, and face tables for all out-of-range integer frames and rejects candidates if validation fails.
-- Monitor progress through `repair.current.state` or `Status.json` in the job directory, and inspect the final summary in `repair.last`.
+- Each pass generates nonzero edits only inside the repair range. Keyframes, handles, integer-frame control curve values, and triangle indices must match the original at F0 and outside the range.
+- Each pass measures 3D Euclidean displacement against the original action, with a **1 mm** limit for every body vertex and bone. For both local and world transforms, NAAC checks the bone head, tail, and two points one bone length along local X and Z to catch axial roll. If any drift is accepted, `ProtectedDrift.csv` lists the peak displacement, frame, and corresponding bone angle per pass.
+- Monitor progress through `repair.current.state` or `Status.json` in the job directory, and inspect the final summary in `repair.last`. The `plugin_version` field records the loaded plugin version in the job's `Run.json` and `Status.json` and the report's `Action.json`.
 - Pass `cache_root` to retain numerical capture files for further analysis; otherwise large files in the default temporary directory are released when the job finishes.
 
 ### Timing and Range Metrics
@@ -147,11 +161,13 @@ Deform weights partition the body surface into **15 anatomical regions**: head/n
 ### Automatic selection and coverage
 
 1. At F0, sum the three vertices' deform weights per anatomical region and assign the triangle to the strongest region. Retain the fraction of weight from directly identified bones to distinguish those from helpers that inherited a region.
-2. Match seams within 0.005 mm in world space. Remove duplicate triangles within each region before counting edge incidence. Follow edges shared by exactly two consistently wound faces. A single vertex, an open edge or a fan does not connect two patches. Across objects or material slots, require at least two paired edges and check normal continuity and direct bone support.
+2. Match seams within 0.005 mm in world space. Remove duplicate triangles within each region before counting edge incidence. When welding overlapping layers creates a fan, preserve unambiguous pairs from the original vertex indices first, then unique pairs within a material slot. Unresolved or inconsistently wound edges remain boundaries. Across objects or material slots, require at least two paired edges and check normal continuity and direct bone support.
 3. Prefer sheets connected to the trunk and adjacent regions. Measure the remaining border length relative to surface area to avoid penalizing finer tessellation. At nine planes along each bone segment, intersect triangles with the plane and measure the directions covered by the resulting line segments out of 16 possible directions. Material names and opacity provide weak hints.
 4. When multiple plausible sheets can affect the choice, cast up to 9 × 16 outward rays using one BVH for that region. The fraction of first hits and the number of sections wrapped by each sheet provide an additional score. Disconnected pieces that cover additional bands of a limb with little overlap can be included. Regions replaced by manual bindings skip ray weighting.
 5. Aggregate coverage again after applying manual bindings. Four or more covered directions count as a covered section. Warn if fewer than five sections are covered, the middle three sections are all uncovered, or the total directional coverage is below 28%. The head check starts at the head pivot so that neck fragments alone cannot pass it. Missing axes and close layer scores also prompt review.
 6. Coverage warnings allow processing to continue. If a required region has no triangles, motion scanning stops and the inspector remains available. Check the selection manually where clothing exactly coincides with skin or the underlying body was removed. Each task reuses the F0 selection for subsequent frames and repair passes.
+
+Eye positions indicate forward direction, with shoulder positions as a fallback. The facial anchor requires at least 67% direct skull weight by both triangle and area averages, plus outward coverage in at least four frontal sections including two of the middle five. A qualifying face takes priority over hair driven by helper bones. Inward caps receive no first-hit votes when an anchor is available. Otherwise the general ranking is used with a review warning. The selector checks for neck surfaces connected to the torso, then records nine neck sections separately in `neck_sections`. A warning appears if at least five skull sections cover fewer than eight directions each. Automatic selection uses existing triangles only.
 
 
 ### Manual bindings and legacy scopes

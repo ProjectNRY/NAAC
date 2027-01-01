@@ -13,6 +13,7 @@ from .anatomy import records, severity, changed, repeat_warning
 from .motion import MotionFit
 from .guidance import Screen
 from .priority import summarize
+from .protection import check_protected_frames
 from .jobs import load, save, repair_bounds
 
 
@@ -23,10 +24,12 @@ def read_series(folder):
 def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False):
     # Once available, use the full source track to initialise the joint map.
     # For an unknown clip start from structural pairs, never the first pose.
+    progress('建立人体分区',1,4)
     pm=PatchMap(d,step=spacing,joint_source=base if stream else None,
                 provisional=stream and base is None)
     # Match records() exactly: Hip and Torso form one reporting region.
     # The unmerged names remain in the source for per-face warnings.
+    progress('建立碰撞索引',2,4)
     det=Detector(d.f[0],d.weld,pm.region)
     if stream:
         # The prefix contains complete rest geometry, weights and enough poses
@@ -34,12 +37,18 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
         d.x=np.load(d.src/'Positions.npy',mmap_mode='r')
         d.n=len(d.x)
     source=base if base is not None else d
+    progress('定位 F0 初始相交',3,4)
     initial_start=time.perf_counter()
     initial=det.contacts(source.x[0],source.f[0])
     initial_seconds=time.perf_counter()-initial_start
     reference=StaticNear(source.f[0],initial)
     baseline=BaselineCrossings(source.f[0],initial,source.region)
+    progress('全身复查',0,d.n)
     initial_stats = det.local.stats
+    # Candidates with an unchanged F0 can share the exact hit list already
+    # computed for this pass. Even in-tolerance movement gets its own query.
+    same_f0 = source is d or (np.array_equal(source.f[0],d.f[0])
+                              and np.array_equal(source.x[0],d.x[0]))
     motion_keys=(baseline.keys,reference.keys)
     counters = np.zeros(11, np.uint64)
     timings = np.zeros(4)
@@ -47,7 +56,7 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
     def one(t):
         start=time.perf_counter()
         faces=d.f[t]
-        raw=initial if not t and source is d else det.contacts(d.x[t],faces,
+        raw=initial if not t and same_f0 else det.contacts(d.x[t],faces,
                                                             motion_keys=motion_keys if t else None)
         contacted=time.perf_counter()
         if t:
@@ -63,7 +72,7 @@ def measure(d,progress,spacing,*,stream=False,base=None,clearance_normals=False)
         overlay=markers.extract(d,t,patches)
         frame=records(pm,t,h,patches,clearance_normals=clearance_normals,reference=reference)
         detail=(contacted-start,matched-contacted,measured-matched,time.perf_counter()-measured)
-        contacts=initial_stats if not t and source is d else det.local.stats
+        contacts=initial_stats if not t and same_f0 else det.local.stats
         return frame,markers.compact(patches),overlay,contacts,stats,muted,warnings,guards,detail,len(raw)
     rows,patches,marks=[],[],[]
     repeats,alerts=0,[]
@@ -171,26 +180,11 @@ def metrics(series,original,motion_start,*,include=None):
                 largest_cm2=max((e['area']*.01 for e in primary),default=0.))
 
 
-def check_protected_frames(base, data, first, last):
-    """Check actual evaluated world and local poses, including driven bones."""
-    if (base.scale!=data.scale or not all(np.array_equal(getattr(base,k),getattr(data,k))
-            for k in ('weld','parents','rest','roles','aliases','control_roles','weights'))):
-        raise ValueError('骨架、权重、接缝或分区映射与原动作不一致')
-    for t in (*range(first), *range(last+1, data.n)):
-        for key in ('basis','pose'):
-            changed=np.any(getattr(data,key)[t]!=getattr(base,key)[t],axis=(1,2))
-            if changed.any():
-                bone=base.bones[np.flatnonzero(changed)[0]]
-                raise ValueError(f'区间外 F{t} 骨骼 {bone} 的 {key} 发生变化，已拒绝修正')
-        if not np.array_equal(base.f[t],data.f[t]) or not np.array_equal(base.x[t],data.x[t]):
-            raise ValueError(f'区间外 F{t} 的主体顶点或三角面发生变化，已拒绝修正')
-
-
 def run(folder,step,*,stream=False):
     start=time.perf_counter()
     def progress(name,i=0,n=0):
         save(folder/'Worker.json',dict(step=step,phase=name,done=i,total=n))
-    progress('读取采样')
+    progress('读取采样',0,4)
     config=load(folder/'Run.json')
     first,last=repair_bounds(config)
     src=folder/str(step)
@@ -206,10 +200,13 @@ def run(folder,step,*,stream=False):
     published=load(src/'Ready.json',optional=True) or {}
     if d.n!=config['end']+1:
         raise ValueError('复查帧数与场景范围不符')
+    drift=None
     if not step: base=d
     if step:
         base.assert_same(d)
-        check_protected_frames(base,d,first,last)
+        drift=check_protected_frames(base,d,first,last)
+        if drift:
+            print(f"警告：第 {step} 轮，{drift['message']}", flush=True)
     save(src/'Pairs.json',[list(g.values()) for g in series])
     save(src/'Patches.json',patches)
     original=read_series(folder/'0') if step else series
@@ -226,6 +223,8 @@ def run(folder,step,*,stream=False):
                                p95=float(np.percentile(values,95)))
     stats=metrics(series,original,config['motion_start'])
     stats.update(d.crossing_summary)
+    if drift:
+        stats['protected_drift']=drift
     stats.update(repair_start=first,repair_end=last,
                  selected=metrics(series,original,first,include=lambda t:t<=last),
                  outside=metrics(series,original,1,include=lambda t:t<first or t>last),
@@ -247,6 +246,13 @@ def run(folder,step,*,stream=False):
     stats['next']=False
     stats['reason']='达到迭代上限'
     if step<config['iterations']:
+        from .reference import Reference
+        source_hash=config.get('source_hash','')
+        if not step:
+            # measure() has joined the stream and returned the complete original.
+            from .warmup import prepare
+            stats['warmup']=prepare(folder,base,source_hash,progress)
+        reference=Reference(folder,base.n,source_hash)
         progress('联合求解骨骼',0,100)
         # Continue from the latest measured pose, including its regressions.
         prior={}
@@ -267,8 +273,9 @@ def run(folder,step,*,stream=False):
                     if e['policy']=='strict' and severity(e)>=2)
         fit=MotionFit(d,base,series,config['controls'],prior,step+1,protected=protected,
                       fidelity=config['fidelity'],visual=config['visual'],screen=screen,
-                      previous_risks=protected_pairs,repair_range=(first,last))
+                      previous_risks=protected_pairs,repair_range=(first,last),reference=reference)
         edits=fit.plan(lambda i,n:progress('联合求解骨骼',i,n))
+        stats['guided_pairs']=sum(int(np.count_nonzero(np.any(v,axis=1))) for v in fit.intent.values())
         stats['guarded_ik']=len(fit.deferred)
         save(src/'Deferred.json',fit.deferred)
         stats['requested']=len(fit.requested)

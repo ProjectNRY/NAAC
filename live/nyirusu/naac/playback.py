@@ -11,7 +11,8 @@ import numpy as np
 class MeshFrames:
     def __init__(self, folder):
         from .naac_frames import load_capture
-        _, self.x, self.f = load_capture(folder)
+        meta, self.x, self.f = load_capture(folder)
+        self.fixed = meta['face_format']=='constant'
         self.n = len(self.x)
 
 

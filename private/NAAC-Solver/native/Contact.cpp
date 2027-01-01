@@ -290,7 +290,7 @@ struct Tree{
 #else
 #define API extern "C" __attribute__((visibility("default")))
 #endif
-API int cc_version(){return 4;}
+API int cc_version(){return 5;}
 static int findPairs(
     int nv,int nf,int ne,int nr,double radius,const double* xyz,const Face* faces,
     const int* weld,const int* ind,const int* edges,const int* part,const uint8_t* policy,

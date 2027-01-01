@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 
 from .surface_bindings import apply_bindings, replaced_regions, resolve_bindings
-from .surface_geometry import SurfaceGeometry, _labels, seam_ids
+from .surface_geometry import SurfaceGeometry, _labels, drain, seam_ids
 
 CN = {"Head": "头壳与颈", "Torso": "躯干", "Hip": "髋部"}
 for _s, _t in [('L', '左'), ('R', '右')]:
@@ -141,7 +141,29 @@ def _axes(rig, landmarks, scale):
         head = points['頭'][0]
         up = head - points['首'][0]
         if np.linalg.norm(up) > 1.e-5:
+            axes['Neck'] = (points['首'][0], head)
             axes['Head'] = (head, head + 1.65 * up)
+            # Eye pivots can be non-deforming MMD controls. They indicate the
+            # direction of the face even when the head is turned at F0.
+            eyes = {}
+            for bone in rig.pose.bones:
+                key = _anatomical_name(pmx_name(bone))
+                if key not in ('左目', '右目'):
+                    key = _anatomical_name(bone.name)
+                if key in ('左目', '右目'):
+                    eyes[key] = np.asarray(rig.matrix_world @ bone.head, float)*scale
+            front = None
+            if len(eyes) == 2:
+                offset = (eyes['左目'] + eyes['右目'])*.5 - head
+                front = offset - up*((offset @ up)/(up @ up))
+                if np.linalg.norm(front) < .1*np.linalg.norm(up):
+                    front = None
+            if front is None and '左腕' in points and '右腕' in points:
+                front = np.cross(points['左腕'][0]-points['右腕'][0], up)
+                if rig.matrix_world.to_3x3().determinant() < 0:
+                    front *= -1
+            if front is not None and np.linalg.norm(front) > 1.e-5:
+                axes['HeadFront'] = front/np.linalg.norm(front)
     for side, prefix in (('L', '左'), ('R', '右')):
         def limb(role, starts, ends):
             segment(side + role, [prefix + n for n in starts], [prefix + n for n in ends])
@@ -294,21 +316,27 @@ def _mesh_roles(o, faces, mapping, landmarks):
     names = list(CN)
     groups = {g.index: names.index(mapping[g.name]) for g in o.vertex_groups if g.name in mapping}
     scores = np.zeros((len(o.data.vertices), len(names)), dtype=np.float32)
-    primary = {g.index for g in o.vertex_groups if g.name in landmarks}
+    named = set(landmarks.values())
+    primary = {g.index for g in o.vertex_groups if g.name in named}
+    head = next((g.index for g in o.vertex_groups if g.name == landmarks.get('頭')), -1)
     direct = np.zeros(len(scores), dtype=np.float32)
+    skull = np.zeros_like(direct)
     for i, vertex in enumerate(o.data.vertices):
         for w in vertex.groups:
             if w.group in groups and w.weight > 1e-7:
                 scores[i, groups[w.group]] += w.weight
                 if w.group in primary:
                     direct[i] += w.weight
+                if w.group == head:
+                    skull[i] += w.weight
     score = scores[faces[:, 0]]
     score += scores[faces[:, 1]]
     score += scores[faces[:, 2]]
     role = np.array(names)[np.argmax(score, axis=1)]
     total = score.sum(axis=1)
     role[total < 1e-6] = ''
-    return role, direct[faces].sum(axis=1) / np.maximum(total, 1.e-6)
+    denominator = np.maximum(total, 1.e-6)
+    return role, direct[faces].sum(axis=1)/denominator, skull[faces].sum(axis=1)/denominator
 
 
 def _mesh_sources(o, used, mapping, aliases):
@@ -365,11 +393,26 @@ class _MeshLayout:
         else:
             self.buffers = None
         self.direct = self.fixed and self.buffers is not None
+        self.triangle_buffers = None
+        if self.fixed and not self.direct:
+            # Some PMX imports expose no material_index attribute. Read the
+            # actual polygon arrays in that case without requesting a fresh
+            # Blender tessellation of an already triangular mesh each frame.
+            try:
+                starts = field(mesh.polygons, 'loop_start')
+                indices = field(mesh.polygons, 'material_index')
+                if (np.array_equal(starts, np.arange(0, len(self.corners), 3, dtype=np.int32))
+                        and np.array_equal(indices, materials)):
+                    self.triangle_buffers = (starts, np.empty_like(starts),
+                                             np.empty_like(self.corners), indices)
+            except (AttributeError, TypeError, RuntimeError):
+                pass
         self.coords = np.empty(3 * self.vertices, np.float32)
         self.poly_ids = np.empty_like(self.polygons)
-        self.tri_loops = np.empty_like(faces)
+        self.tri_loops = None
         self.loop_access = False
         if self.buffers is not None and not self.fixed:
+            self.tri_loops = np.empty_like(faces)
             try:
                 mesh.loop_triangles.foreach_get('loops', self.tri_loops.ravel())
                 self.loop_access = np.array_equal(self.corners[self.tri_loops], faces)
@@ -400,6 +443,14 @@ class _MeshLayout:
         if self.direct and bulk is not None:
             corners, materials = bulk
             faces = corners.reshape(-1, 3)
+        elif self.triangle_buffers is not None:
+            starts, current, corners, materials = self.triangle_buffers
+            mesh.polygons.foreach_get('loop_start', current)
+            if not np.array_equal(current, starts):
+                raise RuntimeError(error)
+            mesh.loops.foreach_get('vertex_index', corners)
+            mesh.polygons.foreach_get('material_index', materials)
+            faces = corners.reshape(-1, 3)
         else:
             # A quad or n-gon can change its diagonal as the pose changes.
             tr = mesh.loop_triangles
@@ -421,20 +472,21 @@ class _MeshLayout:
                 faces = field(tr, 'vertices', 3)
         if not np.array_equal(corners, self.corners) or not np.array_equal(materials, self.materials):
             raise RuntimeError(error)
-        if self.fixed and bulk is None and not np.array_equal(faces, self.corners.reshape(-1, 3)):
+        if (self.fixed and bulk is None and self.triangle_buffers is None
+                and not np.array_equal(faces, self.corners.reshape(-1, 3))):
             raise RuntimeError(error)
         return faces
 
 
 class _WeightedMesh:
     """Keep source triangle IDs, including candidates rejected by the automatic pass."""
-    def __init__(self, obj, evaluated, source, mapping, primary, scale, rule):
+    def __init__(self, obj, evaluated, source, mapping, landmarks, scale, rule):
         self.obj, self.name = obj, source.name
         self.faces = field(evaluated.data.loop_triangles, 'vertices', 3)
-        self.regions, self.direct = _mesh_roles(evaluated, self.faces, mapping, primary)
+        self.regions, self.direct, self.skull = _mesh_roles(evaluated, self.faces, mapping, landmarks)
         self.materials = field(evaluated.data.loop_triangles, 'material_index')
-        self.evaluated = evaluated
         self.xyz = world_mm(evaluated, slice(None), scale)
+        self.mirrored = evaluated.matrix_world.to_3x3().determinant() < 0.
         self.slots = []
         for index in range(max(len(evaluated.material_slots), int(self.materials.max(initial=0))+1)):
             slot = evaluated.material_slots[index] if index < len(evaluated.material_slots) else None
@@ -494,6 +546,16 @@ class CoverageError(ValueError):
 class BodySurface:
     """Construct the selection once at the neutral frame. Keep it fixed during motion."""
     def __init__(self, context, rig=None, *, scope=None, stage=None, diagnose=False):
+        drain(self._build(context, rig, scope, stage, diagnose))
+
+    @classmethod
+    def prepare(cls, context, stage, *, diagnose=False):
+        body = cls.__new__(cls)
+        yield from body._build(context, None, None, stage, diagnose)
+        return body
+
+    def _build(self, context, rig, scope, stage, diagnose):
+        yield '读取骨骼与蒙皮权重'
         started = perf_counter()
         self.rig = stage.rig if stage else (rig or find_rig(context))
         self.scale = float(context.scene.unit_settings.scale_length) * 1000.
@@ -501,7 +563,6 @@ class BodySurface:
         self.sources = {}
         landmarks = {}
         mapping, aliases = bone_map(self.rig, landmarks=landmarks)
-        primary = set(landmarks.values())
         graph = context.evaluated_depsgraph_get()
         axes = _axes(self.rig.evaluated_get(graph), landmarks, self.scale)
         self.scope = stage.scope if stage else _scope_for(context, self.rig, scope)
@@ -518,12 +579,25 @@ class BodySurface:
             o = obj.evaluated_get(graph)
             if rule is None and source.name not in bound and not any(g.name in mapping for g in o.vertex_groups):
                 continue
-            meshes.append(_WeightedMesh(obj, o, source, mapping, primary, self.scale, rule))
+            meshes.append(_WeightedMesh(obj, o, source, mapping, landmarks, self.scale, rule))
+        # A redraw may invalidate evaluated RNA. Only retain the cloned source
+        # objects and copied arrays while the topology work yields to Blender.
+        graph = o = None
+        yield '建立 F0 网格'
         geometry = SurfaceGeometry(meshes, axes)
         if self.scope:
             _legacy_islands(meshes)
         else:
-            geometry.select(replaced_regions(rules, CN))
+            yield from geometry.select_steps(replaced_regions(rules, CN))
+        yield '复核绑定与覆盖'
+        graph = context.evaluated_depsgraph_get()
+        for mesh in meshes:
+            mesh.evaluated = mesh.obj.evaluated_get(graph)
+            data = mesh.evaluated.data
+            if (len(data.vertices) != len(mesh.xyz)
+                    or not np.array_equal(field(data.loop_triangles, 'vertices', 3), mesh.faces)
+                    or not np.array_equal(field(data.loop_triangles, 'material_index'), mesh.materials)):
+                raise RuntimeError(f'{mesh.name} 准备期间的网格或材质发生变化')
         apply_bindings(meshes, rules)
         geometry.prefer_manual()
         self.coverage = geometry.describe(CN, rules, bool(self.scope))
@@ -549,6 +623,8 @@ class BodySurface:
             positions.append(mesh.xyz[used])
             triangles.append(local.reshape(-1, 3).astype(np.int32) + offset)
             layout = _MeshLayout(mesh.evaluated, mesh.faces, mesh.materials)
+            original = stage.source.objects[mesh.name] if stage else obj
+            layout.source_slots = tuple(s.name for s in original.material_slots)
             remap = np.full(layout.vertices, -1, dtype=np.int32)
             remap[used] = np.arange(len(used), dtype=np.int32) + offset
             offset += len(used)

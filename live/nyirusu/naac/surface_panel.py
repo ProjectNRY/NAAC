@@ -5,8 +5,8 @@ from pathlib import Path
 import bpy
 
 from . import repair
-from .mmd_surface import CN, BodySurface, find_rig
-from .stage import open_stage
+from .mmd_surface import CN, find_rig
+from .stage import prepare_stage
 
 
 REGIONS = [(role, label, '') for role, label in CN.items()]
@@ -179,6 +179,12 @@ def _coverage(layout, scene, rig, opts, coverage):
     detail.label(text=f"{_rings(current, coverage)} · {current['triangles']:,} 面 · {current['area_cm2']:.1f} cm²")
     if current.get('sections') and current['warnings']:
         detail.label(text='覆盖方向  ' + '  '.join(map(str, current['sections'])))
+    if current.get('neck_sections'):
+        detail.label(text='颈部方向  ' + '  '.join(map(str, current['neck_sections'])))
+        if 'front_rings' in decision:
+            detail.label(text=f"初选面部 {decision['front_rings']}/{coverage['rings']} 段 · 头骨权重 {decision['direct_head']:.0%}")
+        if decision.get('neck_added'):
+            detail.label(text=f"从躯干接续颈部 {decision['neck_added']:,} 面")
     if current.get('bones'):
         detail.label(text='、'.join(current['bones'][:5]), icon='BONE_DATA', translate=False)
     if not current['slots']:
@@ -193,7 +199,12 @@ def _coverage(layout, scene, rig, opts, coverage):
     for slot in slots:
         col = detail.column(align=True)
         material = slot['material'] or '无材质'
-        col.label(text=f"{slot['object']} · {slot['slot']} · {material}", translate=False)
+        if 'head_weight' in slot:
+            col.label(text=f"{slot['slot']} · {material} · 头骨 {slot['head_weight']:.0%}",translate=False)
+            if coverage['meshes'] > 1:
+                col.label(text=slot['object'],translate=False)
+        else:
+            col.label(text=f"{slot['object']} · {slot['slot']} · {material}", translate=False)
         row = col.row(align=True)
         row.label(text=f"{slot['selected']:,} / {slot['candidates']:,}",
                   icon='PINNED' if slot['manual'] else 'NONE')
@@ -274,36 +285,28 @@ class LIVE_NYIRUSU_NAAC_OT_export_surface(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class LIVE_NYIRUSU_NAAC_OT_check_body(bpy.types.Operator):
+class LIVE_NYIRUSU_NAAC_OT_check_body(repair.InspectionOperator, bpy.types.Operator):
     bl_idname = 'live_nyirusu_naac.check_body'
     bl_label = '检查主体范围'
     bl_description = '在临时场景核对 F0 蒙皮和骨段覆盖，不调用求解器。结果见「蒙皮绑定」'
 
-    def execute(self, context):
-        if repair.current or context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
-            self.report({'INFO'}, '请切到物体模式、结束采样并暂停播放')
-            return {'CANCELLED'}
+    def inspect_steps(self, context):
+        rig = find_rig(context)
+        opts = context.window_manager.live_nyirusu_naac
+        # Do not require complete coverage in order to inspect missing regions.
+        stage = yield from prepare_stage(context, rig, None, opts.disable_rigid_body, False, diagnose=True)
         try:
-            rig = find_rig(context)
-            opts = context.window_manager.live_nyirusu_naac
-            # Do not require complete coverage in order to inspect missing regions.
-            stage = open_stage(context, rig, None, opts.disable_rigid_body, False)
-            try:
-                coverage = BodySurface(context, stage=stage, diagnose=True).coverage
-            finally:
-                stage.close()
-            repair.remember_surface(context.scene, rig, coverage)
-            warnings = [row for row in coverage['regions'] if row['warnings']]
-            if warnings:
-                opts.surface_region = warnings[0]['role']
-            summary = f"{coverage['meshes']} 个网格 · {coverage['triangles']:,} 面"
-            if coverage['unassigned']:
-                self.report({'WARNING'}, f"{summary} · {coverage['unassigned']:,} 个面需手动分区")
-            elif warnings:
-                self.report({'WARNING'}, f'{summary} · {len(warnings)} 个部位需复核，见「蒙皮绑定」')
-            else:
-                self.report({'INFO'}, summary + ' · 详见「蒙皮绑定」')
-        except Exception as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
-        return {'FINISHED'}
+            coverage = stage.coverage
+        finally:
+            stage.close()
+        repair.remember_surface(stage.source, rig, coverage)
+        warnings = [row for row in coverage['regions'] if row['warnings']]
+        if warnings:
+            opts.surface_region = warnings[0]['role']
+        summary = f"{coverage['meshes']} 个网格 · {coverage['triangles']:,} 面"
+        if coverage['unassigned']:
+            self.report({'WARNING'}, f"{summary} · {coverage['unassigned']:,} 个面需手动分区")
+        elif warnings:
+            self.report({'WARNING'}, f'{summary} · {len(warnings)} 个部位需复核，见「蒙皮绑定」')
+        else:
+            self.report({'INFO'}, summary + ' · 详见「蒙皮绑定」')

@@ -88,6 +88,9 @@ def solver_files(native):
     yield PACKAGE / "naac_frames.py", "naac_frames.py"
     for name in ("LICENSE", "NOTICE"):
         yield ROOT / name, f"licenses/naac_frames/{name}"
+    for profile in metadata(SOLVER / "naac_solver/reference_pose.py", "PROFILES"):
+        name = f"naac_solver/calibration/Art_{profile}.npz"
+        yield SOLVER / name, name
     for pattern in ("native/*.cpp", "naac_solver/*.py", "naac_solver/review.css",
                     "naac_solver/review.html", "naac_solver/review.js", "naac_solver/video_export.js"):
         for path in sorted(SOLVER.glob(pattern)):
@@ -102,7 +105,7 @@ def compile_linux(zig, stage):
     zig = zig.resolve(strict=True)
     sources = sorted((SOLVER / "native").glob("*.cpp"))
     subprocess.run([zig, "c++", "-target", "x86_64-linux-gnu.2.31", "-O3", "-std=c++17",
-                    "-fPIC", "-shared", "-g0", "-s", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
+                    "-fPIC", "-shared", "-pthread", "-g0", "-s", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
                     "-ffp-contract=off", *sources, "-o", stage / PLATFORMS["linux"][1]], check=True)
     notices = stage / "licenses"
     notices.mkdir(exist_ok=True)

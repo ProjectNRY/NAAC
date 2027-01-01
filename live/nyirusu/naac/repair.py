@@ -10,8 +10,8 @@ import bpy
 import numpy as np
 
 from .action_edit import (describe,bind,apply,fingerprint,guard_fingers,guard_range,activate,
-                          repair_range,style_hash,guard_style,active_slot,load_repair)
-from .stage import open_stage
+                          repair_range,style_hash,guard_style,active_slot,load_repair,reference_timing)
+from .stage import prepare_stage
 from .capture import capture
 from .kinematics import ReferencePose
 from .mmd_surface import CoverageError, find_rig
@@ -21,6 +21,145 @@ from .bridge import save,load
 current=None
 last=None
 _surface=None
+
+# Fractions describe completed preparation steps, not a guessed time budget.
+_SCENE = ('复制采样场景', '求值 F0 参考姿态')
+_SURFACE = ('读取骨骼与蒙皮权重', '建立 F0 网格', '整理 F0 顶点', '匹配 F0 接缝',
+            '去除重叠三角面', '分析网格连通性', '筛选各部位蒙皮', '复核绑定与覆盖')
+_CAPTURE = ('隔离其他网格', '准备采样缓冲')
+
+
+class Preparation:
+    """Advance one main-thread operation between redraws, including cancellation."""
+    preparing = None
+    timer = None
+
+    def schedule(self, steps, phases):
+        self.preparing = steps
+        self.phases = phases
+        self.timer = self.advance
+        self.show_phase(next(steps))
+        bpy.app.timers.register(self.timer, first_interval=.05)
+
+    def show_phase(self, item):
+        name, done, total = (item, 0, 1) if isinstance(item, str) else item
+        index = self.phases.index(name)
+        self.update(name, index + done/max(1, total), len(self.phases))
+
+    def stop_preparation(self):
+        if self.timer and bpy.app.timers.is_registered(self.timer):
+            bpy.app.timers.unregister(self.timer)
+        self.timer = None
+        if self.preparing is not None:
+            self.preparing.close()
+            self.preparing = None
+
+    def advance(self):
+        if current is not self or self.preparing is None:
+            return None
+        try:
+            if self.cancel:
+                raise InterruptedError('已停止准备')
+            ctx = bpy.context
+            if (bpy.data.filepath != self.project or ctx.window != self.window or
+                    ctx.mode != 'OBJECT' or (ctx.screen and ctx.screen.is_animation_playing)):
+                raise RuntimeError('准备期间窗口、文件或播放状态已改变')
+            phase = next(self.preparing, None)
+            if phase is not None:
+                self.show_phase(phase)
+                return .015
+            self.timer = self.preparing = None
+        except Exception as exc:
+            self.timer = None  # This callback will unregister itself on return.
+            self.stop_preparation()
+            self.preparation_failed(exc, '' if self.cancel else traceback.format_exc())
+        return None
+
+
+class Inspection(Preparation):
+    """The single-frame operators keep their own event timer for self.report()."""
+    inspecting = True
+    cancel = False
+    error = ''
+    phases = ('检查任务与求解器',) + _SCENE + _SURFACE + ('隔离其他网格', '计算单帧相交')
+
+    def __init__(self, context, steps):
+        self.project = bpy.data.filepath
+        self.window, self.scene = context.window, context.scene
+        self.rig = find_rig(context)
+        self.preparing = steps
+        self.state = {}
+        self.show_phase(next(steps))
+        self.manager = context.window_manager
+        self.event = self.manager.event_timer_add(.04, window=self.window)
+
+    def update(self, phase, done, total):
+        self.state.update(phase=phase, done=done, total=total)
+        _refresh()
+
+    def preparation_failed(self, exc, error):
+        self.error = str(exc) if error else ''
+        if isinstance(exc, CoverageError):
+            remember_surface(self.scene, self.rig, exc.coverage)
+
+    def finish(self):
+        global current
+        if current is not self:
+            return
+        current = None
+        self.manager.event_timer_remove(self.event)
+        self.stop_preparation()
+        _refresh()
+
+
+class InspectionOperator:
+    """Use redraw-friendly inspection from a button. Preserve synchronous execute()."""
+    def execute(self, context):
+        from .surface_geometry import drain
+        if current or context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
+            self.report({'INFO'}, '请切到物体模式、结束采样并暂停播放')
+            return {'CANCELLED'}
+        try:
+            drain(self.inspect_steps(context))
+        except Exception as exc:
+            if isinstance(exc, CoverageError):
+                remember_surface(context.scene, find_rig(context), exc.coverage)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        global current
+        if current or context.mode!='OBJECT' or (context.screen and context.screen.is_animation_playing):
+            self.report({'INFO'}, '请切到物体模式、结束采样并暂停播放')
+            return {'CANCELLED'}
+        try:
+            self._job = current = Inspection(context, self.inspect_steps(context))
+            context.window_manager.modal_handler_add(self)
+        except Exception as exc:
+            if current:
+                current.finish()
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        job = self._job
+        if current is not job:
+            return {'CANCELLED'}
+        if event.type == 'ESC':
+            job.cancel = True
+        elif event.type != 'TIMER':
+            return {'PASS_THROUGH'}
+        if job.advance() is not None:
+            return {'PASS_THROUGH'}
+        job.finish()
+        if job.error:
+            self.report({'ERROR'}, job.error)
+        return {'CANCELLED'} if job.error or job.cancel else {'FINISHED'}
+
+    def cancel(self, context):
+        self._job.finish()
 
 
 def remember_surface(scene, rig, coverage):
@@ -41,8 +180,33 @@ def _refresh():
                 area.tag_redraw()
 
 
+def _warmup_source(vmd, pmx, profile):
+    def resolve(value, kind, signature):
+        value=str(value or '').strip()
+        if not value:
+            return ''
+        if value.startswith('//') and not bpy.data.filepath:
+            raise ValueError(f'请指定原始 {kind} 的绝对路径，或先保存当前工程')
+        path=Path(bpy.path.abspath(value)).expanduser().resolve()
+        if path.suffix.lower()!='.'+kind.lower() or not path.is_file():
+            raise ValueError(f'找不到原始 {kind} 文件，请重新选择或清空路径')
+        with path.open('rb') as stream:
+            if stream.read(len(signature))!=signature:
+                raise ValueError(f'原始 {kind} 文件头无效，请检查文件')
+        return str(path)
+
+    vmd=resolve(vmd, 'VMD', b'Vocaloid Motion Data ')
+    if not vmd and str(pmx or '').strip():
+        raise ValueError('请先指定与原始 PMX 对应的 VMD')
+    pmx=resolve(pmx, 'PMX', b'PMX ')
+    if not pmx and profile not in {'AUTO','Kid','Girl','Maid','Miss','Lady','Boy','Lad','Male'}:
+        raise ValueError('原动作适配体型无效')
+    return dict(vmd=vmd, pmx=pmx, profile='AUTO' if pmx else profile)
+
+
 def start(context,directory,iterations=3,motion_start=1,*,cache_root=None,spacing=1.35,
-          camera=None,fidelity=.35,visual=1.,auto_apply=True,sample_wait_ms=50,
+          camera=None,fidelity=.35,visual=1.,auto_apply=True,sample_wait_ms=0,report_renderer='NATIVE',
+          source_vmd='',source_pmx='',source_profile='AUTO',
           disable_rigid_body=True,mute_other_meshes=True,repair_start=None,repair_end=None):
     global current,last
     if current is not None: raise RuntimeError('已有动作任务正在运行')
@@ -61,42 +225,57 @@ def start(context,directory,iterations=3,motion_start=1,*,cache_root=None,spacin
                                or context.scene.objects.get(camera.name)!=camera):
         raise ValueError('请指定本场景的透视或正交摄像机')
     if not (0.<=fidelity<=1. and 0.<=visual<=3.): raise ValueError('请检查动作保真参数')
+    if report_renderer not in ('NATIVE','WORKBENCH'):
+        raise ValueError('请检查报告回放方式')
     settings = dict(auto_apply=bool(auto_apply and iterations), sample_wait_ms=max(0,min(int(sample_wait_ms),200)),
+                    report_renderer=report_renderer,
                     range_mode=range_mode,repair_start=first,repair_end=stop,
                     disable_rigid_body=bool(disable_rigid_body), mute_other_meshes=bool(mute_other_meshes))
     job=Session(context,directory,iterations,motion_start,cache_root,spacing,camera,fidelity,visual,settings)
     current=job
     last=None
     try:
-        staging=time.perf_counter()
-        job.stage=open_stage(context,job.rig,camera,disable_rigid_body,mute_other_meshes)
-        job.info.update(muted_meshes=job.stage.muted,hidden_meshes=job.stage.hidden,
-                        startup_seconds=staging-job.started,snapshot_seconds=time.perf_counter()-staging,
-                        isolation_fallback=job.stage.fallback)
-        save(job.work/'Run.json',job.info)
-        job.begin_scan()
-    except Exception as exc:
-        error = traceback.format_exc()
-        try:
-            if isinstance(exc, CoverageError):
-                job.record_surface(exc.coverage)
-        finally:
-            job.finish(error)
+        job.schedule(job.prepare(source_vmd,source_pmx,source_profile),
+                     ('检查任务与求解器',) + _SCENE + _SURFACE + _CAPTURE)
+    except Exception:
+        job.finish(traceback.format_exc())
         raise
     return job
 
 
 
-class SampleExport:
+class SampleExport(Preparation):
     exporting = True
     cancel = False
 
     def __init__(self, context, folder):
         self.folder = folder
         self.project = bpy.data.filepath
+        self.window, self.scene = context.window, context.scene
         self.rig = find_rig(context)
-        self.state = dict(done=0, total=context.scene.frame_end+1)
+        self.end = context.scene.frame_end
+        self.state = {}
         self.stage = None
+
+    def prepare(self, disable, mute, wait):
+        if bpy.context.scene != self.scene:
+            raise RuntimeError('当前场景已切换')
+        self.stage = yield from prepare_stage(bpy.context, self.rig, self.scene.live_nyirusu_naac_camera,
+                                              disable, mute)
+        yield '准备采样缓冲'
+        self.guard(0)
+        capture(bpy.context, self.folder, self.end, rig=self.stage.rig, guard=self.guard,
+                progress=self.progress, on_finish=self.complete, check_baseline=False,
+                camera=self.stage.camera, stage=self.stage, sample_wait_ms=wait)
+        self.progress(1, self.end+1)
+
+    def update(self, phase, done, total):
+        self.state.update(phase=phase, done=done, total=total)
+        _refresh()
+
+    def preparation_failed(self, exc, error):
+        self.complete(dict(status='failed', error=error, rig=self.rig.name,
+                           coverage=getattr(exc, 'coverage', None)))
 
     def guard(self, _frame):
         if self.cancel:
@@ -104,46 +283,43 @@ class SampleExport:
         self.stage.guard()
 
     def progress(self, done, total):
-        self.state.update(done=done, total=total)
-        _refresh()
+        self.update('导出采样', done, total)
 
     def complete(self, meta):
         global current, last
         if current is not self: return
-        self.stage.close()
+        self.stop_preparation()
+        if self.stage:
+            self.stage.close()
         current = None
         if meta.get('coverage') and self.project == bpy.data.filepath:
-            remember_surface(self.stage.source, self.rig, meta['coverage'])
+            remember_surface(self.scene, self.rig, meta['coverage'])
         last = dict(project=self.project, rig=meta.get("rig"), work=str(self.folder),
                     output=str(self.folder), exported=meta.get("status")=="complete",
                     error=meta.get("error"), phase="已取消" if self.cancel else "导出采样")
         _refresh()
 
 
-def export_sample(context, folder, *, sample_wait_ms=50, disable_rigid_body=True, mute_other_meshes=True):
+def export_sample(context, folder, *, sample_wait_ms=0, disable_rigid_body=True, mute_other_meshes=True):
     global current
     if current is not None or context.scene.frame_end < 1:
         raise ValueError("请先结束当前任务并设置动画帧范围")
     job = SampleExport(context, folder)
     current = job
     try:
-        job.stage=open_stage(context, job.rig, context.scene.live_nyirusu_naac_camera,
-                             disable_rigid_body,mute_other_meshes)
-        capture(context, folder, context.scene.frame_end, rig=job.stage.rig, guard=job.guard,
-                progress=job.progress, on_finish=job.complete, check_baseline=False,
-                camera=job.stage.camera, stage=job.stage, sample_wait_ms=sample_wait_ms)
-    except Exception as exc:
-        if job.stage: job.stage.close()
+        job.schedule(job.prepare(disable_rigid_body, mute_other_meshes, sample_wait_ms),
+                     _SCENE + _SURFACE + _CAPTURE)
+    except Exception:
+        job.stop_preparation()
         current = None
-        if isinstance(exc, CoverageError):
-            remember_surface(context.scene, job.rig, exc.coverage)
         raise
 
 
-class Session:
+class Session(Preparation):
     def __init__(self,context,dest,iterations,motion_start,cache_root,spacing,camera,fidelity,visual,settings):
         self.started=time.perf_counter()
-        self.program=bridge.check()
+        self.window=context.window
+        self.camera=camera
         self.stage=None
         self.scene=context.scene
         self.project=bpy.data.filepath
@@ -165,7 +341,8 @@ class Session:
         dest.mkdir(parents=True,exist_ok=True)
         if cache_root: Path(cache_root).mkdir(parents=True,exist_ok=True)
         self.work=Path(tempfile.mkdtemp(prefix='Collision_',dir=cache_root))
-        self.info=dict(protocol=bridge.PROTOCOL, **settings, project=self.project,rig=self.rig.name,action=self.orig.name,
+        self.info=dict(protocol=bridge.PROTOCOL, plugin_version=bridge.VERSION, **settings,
+                       project=self.project,rig=self.rig.name,action=self.orig.name,
                        slot=self.slot,source_hash=self.hash,source_style=style_hash(self.orig,self.slot),
                        iterations=iterations,
                        motion_start=motion_start,end=self.end,output=str(dest),
@@ -184,18 +361,60 @@ class Session:
         self.candidate_hash=''
         self.state={}
         self.stamp=0.
-        self.update('准备采样')
+        self.rate_origin=None
+        self.playback=None
+        self.reporting=False
+
+    def prepare(self, vmd, pmx, profile):
+        yield '检查任务与求解器'
+        if bpy.context.scene != self.scene:
+            raise RuntimeError('当前场景已切换')
+        self.program=bridge.check()
+        if self.info['iterations']:
+            # Only the private preflight file may contain the source paths.
+            reference=_warmup_source(vmd,pmx,profile)
+            if reference['vmd']:
+                reference['timing']=reference_timing(self.rig,self.orig,self.slot)
+            save(self.work/'WarmupInput.json',reference)
+        staging=time.perf_counter()
+        self.stage=yield from prepare_stage(bpy.context,self.rig,self.camera,
+                                           self.info['disable_rigid_body'],self.info['mute_other_meshes'])
+        self.info.update(muted_meshes=self.stage.muted,hidden_meshes=self.stage.hidden,
+                         skipped_uv=self.stage.skipped_uv,simulated_meshes=self.stage.simulated_meshes,
+                         startup_seconds=staging-self.started,snapshot_seconds=self.stage.snapshot_seconds,
+                         isolation_fallback=self.stage.fallback)
+        save(self.work/'Run.json',self.info)
+        yield '准备采样缓冲'
+        self.begin_scan()
+
+    def preparation_failed(self, exc, error):
+        try:
+            if isinstance(exc,CoverageError):
+                self.record_surface(exc.coverage)
+        finally:
+            self.finish(error)
 
     def update(self,phase,done=0,total=0):
         now=time.perf_counter()
-        if phase==self.state.get('phase') and now-self.stamp<.45 and (not total or done!=total): return
+        interval=.06 if self.preparing is not None or phase=='原动作预热' else .35
+        if phase==self.state.get('phase') and now-self.stamp<interval and (not total or done!=total): return
+        active=phase in ('采样原动作','采样动作副本','采样与复查','制作左右回放','制作动作回放','后台绘制回放')
+        group='采样' if phase.startswith('采样') else phase
+        if not active:
+            self.rate_origin=None
+        elif (not self.rate_origin or self.rate_origin[0]!=group or done<self.state.get('done',0)):
+            self.rate_origin=(group,now,done)
         self.stamp=now
-        self.state=dict(step=self.step,maximum=self.info['iterations'],phase=phase,
+        self.state=dict(plugin_version=bridge.VERSION,step=self.step,maximum=self.info['iterations'],phase=phase,
                         repair_start=self.info['repair_start'],repair_end=self.info['repair_end'],
                         range_mode=self.info['range_mode'],motion_start=self.info['motion_start'],
                         done=done,total=total,best=self.best_index,work=str(self.work),
                         output=str(self.output),seconds=round(now-self.started,2))
         if phase=='采样与复查': self.state['scanned']=self.measured
+        if self.rate_origin:
+            _,started,initial=self.rate_origin
+            if now-started>.6 and done>initial:
+                self.state['frame_rate']=round((done-initial)/(now-started),2)
         save(self.work/'Status.json',self.state)
         _refresh()
 
@@ -224,22 +443,28 @@ class Session:
         save(self.work/'Run.json', self.info)
 
     def begin_scan(self):
-        self.guard()
+        self.guard(0)
+        if fingerprint(self.orig,self.slot)!=self.hash:
+            raise RuntimeError('原动作已被编辑，停止任务')
         self.streaming=False
         self.published=0
         self.measured=0
-        self.update('采样动作副本' if self.step else '采样原动作',0,self.end+1)
+        self.review_setup=None
         self.capture_active=True
+        # The worker reads the original F0 sample on every pass and reports
+        # its intersections. Avoid a separate blocking inspection in Blender.
         capture(bpy.context,self.work/str(self.step),self.end,rig=self.stage.rig,guard=self.guard,
                 progress=self.capture_progress,stream=self.begin_stream,
-                program=self.program,
+                check_baseline=False,
                 on_surface=self.record_surface if self.step == 0 else None,
                 camera=None if self.step else self.stage.camera,on_finish=self.captured,
                 stage=self.stage,sample_wait_ms=self.info['sample_wait_ms'])
+        self.update('采样动作副本' if self.step else '采样原动作',1,self.end+1)
 
     def publish(self,i,finished=False):
+        self.published_at=time.perf_counter()
         save(self.work/str(self.step)/'Ready.json',dict(ready=i,finished=finished,
-                                                        published_at=time.perf_counter()))
+                                                        published_at=self.published_at))
         self.published=i
 
     def begin_stream(self,i):
@@ -253,10 +478,15 @@ class Session:
             return
         if self.process.poll() is not None:
             raise RuntimeError('并行检测异常退出，见 '+str(self.work/'Worker.log'))
-        if i-self.published>=10: self.publish(i)
+        if i-self.published>=10 or time.perf_counter()-self.published_at>=.4:
+            self.publish(i)
         status=load(self.work/'Worker.json',optional=True)
-        if status and status['step']==self.step and status['phase']=='全身复查':
-            self.measured=status['done']
+        if status and status['step']==self.step:
+            if status['phase']=='全身复查':
+                self.measured=status['done']
+                self.review_setup=None
+            elif not self.measured:
+                self.review_setup=status
         self.update('采样与复查',i,n)
 
     def restore(self):
@@ -281,7 +511,7 @@ class Session:
             self.publish(self.end+1,finished=True)
             if not self.streaming:
                 self.spawn(False)
-            bpy.app.timers.register(self.poll,first_interval=.3)
+            bpy.app.timers.register(self.poll,first_interval=.06)
         except Exception:
             self.finish(traceback.format_exc())
 
@@ -301,6 +531,9 @@ class Session:
         archive_actions(self.info,self.orig,self.best)
         save(self.work/'Run.json',self.info)
         save(self.output/'Action.json',self.info)
+        if self.info['report_renderer']=='NATIVE':
+            self.review_done('')
+            return
         try:
             from .workbench import Workbench
             self.player=Workbench(self.work,self.best_index,self.review_guard,
@@ -327,6 +560,10 @@ class Session:
                 (self.work/'Workbench.log').write_text(error,encoding='utf8')
                 self.info['workbench_error']=error.strip().splitlines()[-1]
                 save(self.work/'Run.json',self.info)
+            # The report process needs only the immutable samples. Return the
+            # source window as soon as the last Blender operation is complete.
+            self.stage.close()
+            self.stage=None
             self.spawn(True)
             bpy.app.timers.register(self.poll,first_interval=.2)
         except Exception:
@@ -335,7 +572,8 @@ class Session:
 
     def spawn(self,report,*,stream=False):
         self.reporting=report
-        self.update('整理复核报告' if report else '启动全身复查')
+        if not stream:
+            self.update('整理复核报告' if report else '启动全身复查')
         self.process=bridge.start_job(self.program,self.work,self.step,report=report,stream=stream)
 
     def drop(self,act):
@@ -349,12 +587,17 @@ class Session:
         root=self.work.resolve()
         if root.parent!=Path(tempfile.gettempdir()).resolve() or not root.name.startswith('Collision_'):
             return
+        source=root/'WarmupInput.json'
+        if source.resolve()==source:
+            try: source.unlink(missing_ok=True)
+            except OSError: pass
         for step in range(self.step+1):
             sub=root/str(step)
             if sub.resolve()!=sub: continue
             for name in ('Faces.npy','FaceRanges.npy','FaceDeltas.bin','Positions.npy','Pose.npz','Weights.npz','Surface.npz',
                          'Pairs.json','Patches.json','Requested.json','Keys.json','Regressions.json','Edits.npz',
                          'Overlay.npz','Protected.json','Prefix.npz','Ready.json','Guidance.npz',
+                         'Reference.npz','Reference.tmp',
                           'Deferred.json','SelfWarnings.json','InitialCrossings.json'):
                 p=sub/name
                 if p.resolve()!=p: continue
@@ -382,7 +625,10 @@ class Session:
                 info=load(self.work/'Worker.json',optional=True)
                 if info and info['step']==self.step and (not self.reporting or info['phase']!='本轮完成'):
                     self.update(info['phase'],info['done'],info['total'])
-                return .35
+                if not self.reporting and not self.step and self.info['iterations'] and (
+                        not info or info['phase'] not in ('联合求解骨骼','本轮完成')):
+                    return .06
+                return .25
             self.process=None
             if code:
                 log=self.work/'Worker.log'
@@ -391,9 +637,9 @@ class Session:
                     tail=stream.read().decode('utf-8',errors='replace').strip().splitlines()
                 raise RuntimeError(tail[-1] if tail else '后台处理失败，请查看 '+str(log))
             if self.reporting:
-                self.guard()
                 info=load(self.output/'Action.json')
                 info['report_seconds']=time.perf_counter()-self.started-self.info['wall_seconds']
+                self.playback=info.get('playback')
                 save(self.output/'Action.json',info)
                 self.finish()
                 return None
@@ -420,34 +666,56 @@ class Session:
                 self.begin_review()
                 return None
             self.step+=1
-            self.update('调整关键帧')
-            sub=self.work/str(self.step)
-            self.preview=self.orig.copy()
-            self.candidate_hash=''
-            self.preview.use_fake_user=False
-            self.preview.name='CollisionCandidate'
-            with np.load(sub/'Edits.npz') as z:
-                edits={k:z[k] for k in z.files}
-            base=ReferencePose(self.work/'0')
-            changes=apply(self.preview,self.info,base,edits)
-            guard_range(self.orig,self.preview,self.info)
-            guard_fingers(self.rig,self.orig,self.preview,self.slot)
-            save(sub/'Keys.json',changes)
-            self.candidate_hash=fingerprint(self.preview,self.slot)
-            self.candidate_style=style_hash(self.preview,self.slot)
-            bind(self.stage.rig,self.preview,self.slot)
-            self.stage.scene.frame_set(0)
-            self.begin_scan()
+            world=self.stage.scene.rigidbody_world
+            reset=bool(world and world.enabled)
+            phases=('重置模拟副本',) + _SCENE + ('隔离其他网格',) if reset else ()
+            self.schedule(self.prepare_candidate(reset),phases+('调整关键帧','复核副本 F0'))
             return None
         except Exception:
             self.finish(traceback.format_exc())
             return None
+
+    def prepare_candidate(self, reset):
+        if reset:
+            yield '重置模拟副本'
+            self.guard()
+            template=self.stage.surface_template()
+            mute=self.stage.mute_other_meshes
+            self.stage.close()
+            if bpy.context.scene!=self.scene:
+                raise RuntimeError('无法恢复原场景以重建模拟副本')
+            self.stage=yield from prepare_stage(bpy.context,self.rig,self.camera,
+                                               self.info['disable_rigid_body'],mute,template=template)
+        yield '调整关键帧'
+        self.guard()
+        self.write_candidate()
+        yield '复核副本 F0'
+        self.begin_scan()
+
+    def write_candidate(self):
+        sub=self.work/str(self.step)
+        self.preview=self.orig.copy()
+        self.candidate_hash=''
+        self.preview.use_fake_user=False
+        self.preview.name='CollisionCandidate'
+        with np.load(sub/'Edits.npz') as z:
+            edits={k:z[k] for k in z.files}
+        base=ReferencePose(self.work/'0')
+        changes=apply(self.preview,self.info,base,edits)
+        guard_range(self.orig,self.preview,self.info)
+        guard_fingers(self.rig,self.orig,self.preview,self.slot)
+        save(sub/'Keys.json',changes)
+        self.candidate_hash=fingerprint(self.preview,self.slot)
+        self.candidate_style=style_hash(self.preview,self.slot)
+        bind(self.stage.rig,self.preview,self.slot)
+        self.stage.scene.frame_set(0)
 
     def finish(self,error=''):
         global current,last
         if current is not self:
             return
         try:
+            self.stop_preparation()
             if self.process and self.process.poll() is None:
                 self.process.terminate()
                 try:
@@ -466,13 +734,20 @@ class Session:
                 selected=None
             if selected and self.info['auto_apply']:
                 try:
-                    if (bpy.context.scene!=self.scene or bpy.data.filepath!=self.project
-                            or find_rig(bpy.context)!=self.rig):
-                        raise ValueError('当前场景或骨架已改变')
+                    # Rendering has already released the staging scene. The
+                    # archived result stays usable if the user resumes work.
+                    ctx=bpy.context
+                    if ctx.mode!='OBJECT' or (ctx.screen and ctx.screen.is_animation_playing):
+                        raise ValueError('已存档，请暂停播放并在物体模式手动应用')
+                    if (ctx.window!=self.window or ctx.scene!=self.scene or bpy.data.filepath!=self.project
+                            or self.scene.frame_end!=self.end or self.rig.name!=self.info['rig']
+                            or find_rig(ctx)!=self.rig):
+                        raise ValueError('场景、帧范围或骨架已改变，修复版已存档')
                     _apply_result(bpy.context,self.rig,self.orig,selected,self.output)
                 except Exception as exc:
                     notice=str(exc)
-            showing=selected is not None and self.rig.animation_data.action==selected
+            active=self.rig.animation_data.action if self.rig.animation_data else None
+            showing=selected is not None and active==selected
             name=selected.name if selected else None
             if selected and not showing and fingerprint(selected,self.slot)==self.info['preview_hash']:
                 # An unchecked result lives in Actions.blend until explicitly applied.
@@ -482,9 +757,10 @@ class Session:
                               rig=self.rig.name,project=self.project,slot=self.slot,
                               scan_only=not self.info['iterations'],showing_preview=showing,
                               preview=name,stored_only=bool(name and not showing),
-                              source_restored=self.rig.animation_data.action==self.orig,
+                              source_restored=active==self.orig,
                               unchanged=fingerprint(self.orig,self.slot)==self.hash)
             if not error and not self.cancel:
+                self.state['playback']=self.playback
                 self.state['summary']=load(self.work/str(self.best_index)/'Metrics.json')
                 self.state['before']=load(self.work/'0'/'Metrics.json')
             self.release_samples()
@@ -536,12 +812,12 @@ def interrupt_job(*_):
         return
     job.cancel = True
     player = getattr(job, "player", None)
-    if player is not None and player.writer is not None:
+    if player is not None:
         try:
-            player.writer.close(abort=True)
-        except (OSError, RuntimeError):
+            player.abort()
+        except (OSError, RuntimeError, ReferenceError):
             pass
-        player.writer = None
+        job.player = None
     if isinstance(job, SampleExport):
         job.complete(dict(status='cancelled'))
     else:

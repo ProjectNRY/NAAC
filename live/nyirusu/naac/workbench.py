@@ -24,7 +24,7 @@ def _viewport():
 
 
 class Workbench:
-    """Temporary review meshes exist only during a synchronous drawing batch."""
+    """One mesh and one offscreen target per review, owned by the staging scene."""
     def __init__(self,folder,best,check,progress,done):
         self.started=time.perf_counter()
         self.root=Path(folder)
@@ -40,6 +40,9 @@ class Workbench:
         self.prior=None
         self.i=0
         self.writer=None
+        self.buffer=None
+        self.timer=None
+        self.fixed=all(d.fixed for d in self.data)
         self.objects=[]
         self.cam['renderer']='Workbench'
         self.n=self.data[0].n
@@ -69,27 +72,45 @@ class Workbench:
         wall.update()
 
     def clear(self):
+        if self.buffer is not None:
+            try: self.buffer.free()
+            except (ReferenceError,RuntimeError): pass
+            self.buffer=None
         for obj in self.objects:
-            mesh=obj.data
-            bpy.data.objects.remove(obj,do_unlink=True)
-            if not mesh.users: bpy.data.meshes.remove(mesh)
+            try:
+                mesh=obj.data
+                bpy.data.objects.remove(obj,do_unlink=True)
+                if not mesh.users: bpy.data.meshes.remove(mesh)
+            except ReferenceError:
+                pass
         self.objects.clear()
+        self.data.clear()
         self.mesh=self.prior=None
-        bpy.context.view_layer.update()
+
+    def abort(self):
+        if self.timer and bpy.app.timers.is_registered(self.timer):
+            bpy.app.timers.unregister(self.timer)
+        self.timer=None
+        try:
+            if self.writer: self.writer.close(abort=True)
+        finally:
+            self.clear()
 
     def geometry(self,t):
         mesh=self.mesh
+        faces=self.prior if self.fixed else None
         if len(self.data)==1:
             a=self.data[0]
-            faces=np.ascontiguousarray(a.f[t],dtype='i4')
+            if faces is None: faces=np.ascontiguousarray(a.f[t],dtype='i4')
             points=self.proj.mesh(a.x[t],t,.5)
         else:
             a,b=self.data
-            faces=np.ascontiguousarray(np.vstack((a.f[t],b.f[t]+self.count)),dtype='i4')
+            if faces is None:
+                faces=np.ascontiguousarray(np.vstack((a.f[t],b.f[t]+self.count)),dtype='i4')
             points=np.vstack([self.proj.mesh(dat.x[t],t,j) for j,dat in enumerate(self.data)])
         points[:,1]*=min(1.,900./max(1.,np.max(abs(points[:,1]))))
         vertices=np.ascontiguousarray(points*.001,dtype='f4')
-        if self.prior is None or not np.array_equal(faces,self.prior):
+        if self.prior is None or (faces is not self.prior and not np.array_equal(faces,self.prior)):
             mesh.clear_geometry()
             mesh.vertices.add(len(vertices))
             mesh.vertices.foreach_set('co',vertices.ravel())
@@ -126,26 +147,22 @@ class Workbench:
               (sp.shading,'show_cavity',False),(sp.shading,'show_shadows',False),
               (sp.shading,'show_specular_highlight',False),(sp.shading,'show_backface_culling',False)]
         previous=[]
-        buffer=None
         try:
             for obj,key,target in opts:
                 value=getattr(obj,key)
                 if value!=target:
                     previous.append((obj,key,value))
                     setattr(obj,key,target)
-            self.build()
-            buffer=gpu.types.GPUOffScreen(self.w,self.h)
+            if self.buffer is None:
+                self.build()
+                self.buffer=gpu.types.GPUOffScreen(self.w,self.h)
             until=time.perf_counter()+.18
             initial=self.i
             while self.i<self.n and (self.i==initial or time.perf_counter()<until):
-                self.draw(buffer,sp,region,self.i)
+                self.draw(self.buffer,sp,region,self.i)
                 self.i+=1
         finally:
-            try:
-                if buffer: buffer.free()
-                self.clear()
-            finally:
-                for obj,key,value in reversed(previous): setattr(obj,key,value)
+            for obj,key,value in reversed(previous): setattr(obj,key,value)
 
     def tick(self):
         try:
@@ -156,13 +173,15 @@ class Workbench:
             self.progress('制作左右回放' if len(self.data)==2 else '制作动作回放',self.i,self.n)
             if self.i<self.n: return .012
             self.writer.close()
+            self.timer=None
+            self.clear()
             self.cam.update(ext=self.writer.ext,seconds=time.perf_counter()-self.started)
             save(self.root/'Camera.json',self.cam)
         except Exception:
             error=traceback.format_exc()
-            if self.writer:
-                try: self.writer.close(abort=True)
-                except Exception: pass
+            self.timer=None
+            try: self.abort()
+            except Exception: pass
             self.done(error)
             return None
         self.done('')
@@ -170,4 +189,5 @@ class Workbench:
 
     def start(self):
         self.progress('制作左右回放' if len(self.data)==2 else '制作动作回放',0,self.n)
-        bpy.app.timers.register(self.tick,first_interval=.06)
+        self.timer=self.tick
+        bpy.app.timers.register(self.timer,first_interval=.06)

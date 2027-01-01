@@ -22,3 +22,10 @@ live/nyirusu/naac/naac_frames.py in the repository. Its GPL text and
 attribution notice are at the repository root and in licenses/naac_frames/
 in the solver ZIP. NGPLv3 imposes no conditions on that file itself.
 Toolchain and runtime components retain their respective licenses.
+
+Calibration data
+
+The eight normalized skeleton graphs in naac_solver/calibration are
+derived from the Art_* rest poses in 星穹铁道标准素体FBX合集,
+extracted and organized by 蒙德究史尼. They contain numerical
+skeletal reference data. Meshes, textures and FBX files are omitted.

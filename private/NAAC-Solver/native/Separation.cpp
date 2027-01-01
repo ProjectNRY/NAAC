@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <future>
+#include <thread>
 #include <vector>
 using namespace std;
 #ifdef _WIN32
@@ -63,8 +65,9 @@ struct Query {
         if(gap+bonus>score){score=gap+bonus;hit.gap=gap;hit.axis=n;}
         return gap>stop;
     }
-    Contact run(const vector<V>& dirs) {
+    Contact run(const vector<V>& dirs,V seed={}) {
         if(a.bound(b)>stop)return {};
+        if(seed.len2()>.5 && axis(seed))return {};
         V dc=a.center-b.center;
         if(dc.len2()>1.e-12 && axis(dc.unit()))return {};
         if(pref.len2()>.5 && axis(pref))return {};
@@ -93,30 +96,67 @@ struct Query {
 }
 static_assert(sizeof(Contact)==10*sizeof(double),"ABI");
 
-API int cc_support(int nf,int nv,int ng,int np,double radius,double memory,const V *x,
-                   const int32_t *bounds,const int32_t *pairs,Contact *out) {
+API int cc_support(int nf,int nv,int ng,int np,int nr,double radius,double memory,const V *x,
+                   const int32_t *bounds,const int32_t *pairs,const int32_t *mapping,
+                   const V *tracks,Contact *out) {
     if(nf<=0||nv<=0||ng<=0||np<=0||!x||!bounds||!pairs||!out||radius<=0||memory<0)return -1;
+    if(nr<0||(nr&&(!mapping||!tracks)))return -5;
+    if(nr)for(int j=0;j<np;++j)if(mapping[j]<-nr||mapping[j]>nr)return -5;
     if(bounds[0]!=0||bounds[ng]!=nv)return -2;
     for(int i=0;i<ng;i++)if(bounds[i+1]<=bounds[i])return -2;
     for(int i=0;i<2*np;i++)if(pairs[i]<0||pairs[i]>=ng)return -3;
     try{
-        vector<Group> g(ng);
+        vector<Group> groups(size_t(nf)*ng);
         vector<V> dirs;
-        vector<V> pref(np);
         for(int k=0;k<104;k++){
             double z=(2*k+1)/104.-1,r=sqrt(1-z*z),a=2.399963229728653*k;
             dirs.push_back({r*cos(a),r*sin(a),z});
         }
         for(int t=0;t<nf;t++){
             auto p=x+size_t(t)*nv;
-            for(int j=0;j<ng;++j){g[j]=Group{};g[j].set(p,bounds[j],bounds[j+1]);}
-            for(int j=0;j<np;++j){
-                Query q{p,g[pairs[j*2]],g[pairs[j*2+1]],pref[j],memory,radius};
-                Contact h=q.run(dirs);
-                out[size_t(t)*np+j]=h;
-                pref[j]=h.axis;
-            }
+            auto g=groups.data()+size_t(t)*ng;
+            for(int j=0;j<ng;++j)g[j].set(p,bounds[j],bounds[j+1]);
         }
+        // History couples successive frames of one link, never two links.
+        // Interleave links so heavy shoulder and palm queries are distributed
+        // across workers without splitting a trajectory or changing its order.
+        const int lanes=size_t(nf)*np<1024?1:min({6,np,max(1,int(thread::hardware_concurrency())-1)});
+        auto run=[&](int lane){
+          vector<V> pref((np+lanes-1)/lanes);
+          for(int t=0;t<nf;t++){
+            const auto p=x+size_t(t)*nv;
+            const auto g=groups.data()+size_t(t)*ng;
+            for(int j=lane;j<np;j+=lanes){
+                Query q{p,g[pairs[j*2]],g[pairs[j*2+1]],pref[j/lanes],memory,radius};
+                Contact h=q.run(dirs);
+                // Keep the geometric history independent of the source. Never
+                // attract a clear neighbour, or use a biased score as a gap.
+                pref[j/lanes]=h.axis;
+                int code=nr?mapping[j]:0;
+                if(code && h.gap<0. && h.gap>-1.e4){
+                    V hint=tracks[size_t(abs(code)-1)*nf+t]*(code<0?-1.:1.);
+                    double magnitude=sqrt(hint.len2());
+                    if(magnitude>.5 && h.axis.dot(hint)<.95*magnitude){
+                        // A shallow contact has a small budget for taking a
+                        // longer way out. A deep one can choose the other side.
+                        double limit=min(magnitude,2.-.8*h.gap);
+                        V bias=hint*(limit/magnitude)+q.pref*memory;
+                        double weight=sqrt(bias.len2());
+                        if(weight>.5){
+                            Query guided{p,q.a,q.b,bias.unit(),weight,radius};
+                            Contact alternate=guided.run(dirs,h.axis);
+                            if(alternate.gap>-1.e4)h=alternate;
+                        }
+                    }
+                }
+                out[size_t(t)*np+j]=h;
+            }
+          }
+        };
+        vector<future<void>> jobs;
+        for(int i=1;i<lanes;++i)jobs.emplace_back(async(launch::async,run,i));
+        run(0);
+        for(auto& job:jobs)job.get();
         return 0;
     }catch(...){return -4;}
 }

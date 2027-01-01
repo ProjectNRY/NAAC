@@ -248,6 +248,7 @@ $('files').onclick=()=>{
   section('回放',[['完整视频（无标记）',P.video],['当前帧图片',imagePath(shown<0?time:shown)]]);
   section('动作',[['动作库','Actions.blend',!!c.archive],['修复数据','Repair.npz',compared],['动作信息','Action.json']]);
   section('蒙皮',[['覆盖与候选材质','Surface.json',!!c.coverage]]);
+  section('保护帧',[['求值偏差','ProtectedDrift.csv',H.some(h=>h.protected_drift)]]);
     section('碰撞',[['初始相交位置','InitialCrossings.csv'],['动作警告','SelfWarnings.csv'],['剩余风险','Remaining.csv'],['新增与加重','Regressions.csv'],['全部区间','Intervals.csv'],['逐帧接触','Contacts.csv'],['各轮变化','IterationChanges.csv']]);
   section('改动幅度',[['关键帧','Keys.csv'],['峰值摘要','Review.csv'],['逐帧偏移','Motion.csv'],['关节明细','Motion.json'],['投影偏移','Projection.csv'],['屈肘补偿','Elbows.csv',!!c.elbow_review],['暂缓修正','Deferred.csv',!!c.deferred_ik]]);
   section('运行数据',[['迭代记录','Iterations.csv'],['采样耗时','Timing.csv'],['完整数据','Report.json'],['报告说明','README.md'],['求解器署名','Credits.txt']]);
@@ -1025,6 +1026,17 @@ pairs($('config'),[
   ['角色骨架',c.rig],['检查范围',span(0,c.end)],['统计起帧',frame(c.motion_start)],
   [scanOnly?'检测选区':'修正范围',span(c.repair_start,c.repair_end)],
   ['迭代轮次',scanOnly?'仅检测':c.iterations],['参考相机',c.camera||'正面视图'],
+  ...(c.simulated_meshes?[['保留刚体网格',fmt(c.simulated_meshes)+' 个']]:[]),
+  ...(c.skipped_uv?.length?[['跳过 UV 修改器',fmt(c.skipped_uv.length)+' 个']]:[]),
+  ...H.filter(h=>h.protected_drift).map(h=>['第 '+h.step+' 轮保护帧提示',h.protected_drift.message]),
+  ...(c.warmup?[
+    ['原动作预热',c.warmup.label],['预热耗时',unit(c.warmup.seconds,'秒',2)],
+    ['有效参考帧',fmt(c.warmup.frames)+' 帧'],['首轮方向参考',fmt(H[0].guided_pairs||0)+' 组'],
+    ...(c.warmup.alignment?[
+      ['VMD 起帧','F'+fix(c.warmup.alignment.offset)],['时间缩放',fix(c.warmup.alignment.rate)+'×']
+    ]:[]),
+    ...c.warmup.notes.map(note=>['预热提示',note])
+  ]:[]),
   ['偏离约束',fix(c.fidelity)],['投影权重',fix(c.visual)],['采样间距',unit(c.spacing,'mm',2)]
 ]);
 const flow=c.flow;
@@ -1039,6 +1051,8 @@ pairs($('flow'),[
 pairs($('output'),[
   ['原动作',c.action],['保留动作',c.preview||c.action],['回放方式',P.renderer],
   ['分辨率',W+' × '+Ht],['帧率',Number(fps.toFixed(3))+' fps'],['总帧数',fmt(n)],
+  ...(P.render_fps?[['回放生成速度',fix(P.render_fps,1)+' 帧/秒'],['绘制线程',fmt(P.workers)]]:[]),
+  ...(P.publish_seconds!=null?[['保存帧图与封装视频',unit(P.publish_seconds,'秒',2)]]:[]),
   ['回放渲染耗时',duration(P.seconds)],['生成时间',c.created?.replace('T',' ')]
 ]);
 function showTab(key){
@@ -1081,12 +1095,17 @@ function setupSurfaceScope(){
     const coverage=row.insertCell();
     coverage.textContent=r.rings==null?'未测':r.rings+' / '+surface.rings;
     if(r.sections?.length)coverage.title='各截面覆盖方向数  '+r.sections.join(' · ');
+    if(r.neck_sections?.length){
+      coverage.append(node('small','','颈部 '+r.neck_sections.filter(n=>n>=surface.directions/4).length+' / '+surface.rings));
+      coverage.title+='\n颈部各截面覆盖方向数  '+r.neck_sections.join(' · ');
+    }
     row.insertCell().textContent=fmt(r.triangles);
     row.insertCell().textContent=fix(r.area_cm2,1);
     const slots=row.insertCell();
     for(const s of r.slots.filter(s=>s.selected)){
       const label=s.object+' · '+s.slot+' · '+(s.material||'无材质')+'　'+fmt(s.selected)+' 面';
-      slots.append(node('div','',label+(s.manual?'（手动 '+fmt(s.manual)+' 面）':'')));
+      const weight=s.head_weight==null?'':' · 头骨权重 '+fix(100*s.head_weight,1)+'%';
+      slots.append(node('div','',label+weight+(s.manual?'（手动 '+fmt(s.manual)+' 面）':'')));
     }
     row.insertCell().textContent=r.warnings.join('、');
   }

@@ -8,7 +8,8 @@ import bpy
 from . import ADDON_ID, repair, report_export, surface_panel
 from .action_edit import bind, repair_range, load_repair
 from .mmd_surface import CN, find_rig, rig_choices, mmd_ready
-from .bridge import executable, python_path, PROGRAM_NAME, SolverUnavailable
+from .naac_frames import PROTECTED_MM
+from .bridge import executable, python_path, PROGRAM_NAME, SolverUnavailable, VERSION
 
 
 class NAAC_Preferences(bpy.types.AddonPreferences):
@@ -18,6 +19,13 @@ class NAAC_Preferences(bpy.types.AddonPreferences):
         description="选择 NAAC-Solver 包中的 NAACSolver.py，留空时自动查找")
 
     def draw(self, context):
+        # The legacy installer can refresh bl_info without replacing the
+        # running panel. Use the same metadata cache as Blender's add-on list.
+        import addon_utils
+        installed = next((".".join(map(str, mod.bl_info["version"]))
+                          for mod in addon_utils.modules(refresh=False) if mod.__name__ == ADDON_ID), None)
+        if installed and installed != VERSION:
+            self.layout.label(text=f"当前运行 NAAC {VERSION}，请重启 Blender 加载 {installed}", icon='ERROR')
         self.layout.prop(self, "solver_path")
 
 
@@ -36,6 +44,11 @@ def _span(first, last):
     return f'F{first}' if first == last else f'F{first} – F{last}'
 
 
+def _source_changed(self, context):
+    if not self.source_vmd.strip():
+        self.source_pmx = ''
+
+
 class NAAC_Settings(bpy.types.PropertyGroup):
     surface_region: bpy.props.EnumProperty(name='部位', items=surface_panel.REGIONS)
     surface_overview: bpy.props.BoolProperty(name='全部部位覆盖', default=False)
@@ -47,14 +60,29 @@ class NAAC_Settings(bpy.types.PropertyGroup):
         description='包含此帧，F0 为参考姿态')
     repair_end: bpy.props.IntProperty(name='结束帧', default=1, soft_min=1,
         description='包含此帧。与起始帧相同时只修正一帧')
+    source_vmd: bpy.props.StringProperty(name='原始 VMD', subtype='FILE_PATH', update=_source_changed,
+        description='可选。用于判断原动作中身体各部位的相对位置。留空时使用当前 Blender 原动作')
+    source_pmx: bpy.props.StringProperty(name='原始 PMX', subtype='FILE_PATH',
+        description='可选。选择制作这份 VMD 时所用的模型，预热时优先采用它的骨架')
+    source_profile: bpy.props.EnumProperty(name='原动作适配体型', default='AUTO',
+        description='选择原动作适配的人物比例，预热完成后各轮共用同一份位置参考',
+        items=[('AUTO', '自动', '综合八套参考骨架，方向判断不一致时降低引导强度'),
+               ('Kid', '小孩 · Kid', '小孩体型'), ('Girl', '女孩 · Girl', '女孩体型'),
+               ('Maid', '少女 · Maid', '少女体型'), ('Miss', '小姐 · Miss', '小姐体型'),
+               ('Lady', '女士 · Lady', '女士体型'), ('Boy', '男孩 · Boy', '男孩体型'),
+               ('Lad', '小伙 · Lad', '小伙体型'), ('Male', '男子 · Male', '男子体型')])
     auto_apply: bpy.props.BoolProperty(name='自动应用修复后的动作',default=True,
         description='成功后备份原动作并切换到修复版。关闭时可稍后手动应用')
     disable_rigid_body: bpy.props.BoolProperty(name='解算时禁用刚体世界',default=True,
         description='在采样副本中暂停刚体模拟，避免缓存干扰。依赖刚体驱动身体时可关闭')
     mute_other_meshes: bpy.props.BoolProperty(name='解算时静音其它网格',default=True,
         description='仅显示当前角色的主体网格，跳过无关网格动画，保留人体形变和相机依赖')
-    sample_wait_ms: bpy.props.IntProperty(name='采样批次间等待（毫秒）',min=0,max=200,default=50,
-        description='两批采样间主动等待的时间。0 表示立即继续，不影响检测精度')
+    sample_wait_ms: bpy.props.IntProperty(name='采样批次间等待（毫秒）',min=0,max=200,default=0,
+        description='默认每批让出界面后立即继续。需要更长的操作间隔时可增加等待时间')
+    report_renderer: bpy.props.EnumProperty(name='报告回放',default='NATIVE',
+        description='逐帧生成完整回放及对比视频，使用同一套采样网格与构图',
+        items=[('NATIVE','后台并行','在后台用采样网格绘制，无需 Blender 视口'),
+               ('WORKBENCH','Blender Workbench','使用 Blender 的工作室光照，在复杂场景中可能较慢')])
     iterations: bpy.props.IntProperty(name='迭代轮次',min=1,max=10,default=3,
         description='采用最后完成复查的一轮，可提前结束')
     motion_start: bpy.props.IntProperty(name='统计起帧',min=0,default=1,
@@ -88,8 +116,11 @@ class LIVE_NYIRUSU_NAAC_OT_repair(bpy.types.Operator):
         try:
             repair.start(context,output,iterations=0 if self.scan_only else opts.iterations,
                          motion_start=opts.motion_start,
+                         source_vmd=opts.source_vmd,source_pmx=opts.source_pmx,
+                         source_profile=opts.source_profile,
                          camera=context.scene.live_nyirusu_naac_camera,
                          fidelity=opts.fidelity,visual=opts.visual,auto_apply=opts.auto_apply,
+                         report_renderer=opts.report_renderer,
                          disable_rigid_body=opts.disable_rigid_body,mute_other_meshes=opts.mute_other_meshes,
                          sample_wait_ms=opts.sample_wait_ms, **_range_args(opts))
         except SolverUnavailable as exc:
@@ -265,12 +296,19 @@ def _section(layout,name,title,*,closed=True):
 
 def _progress(layout,job):
     state=job.state
+    if getattr(job, 'inspecting', False):
+        _line(layout,'骨架',job.rig.name,'ARMATURE_DATA')
+        fraction=state['done']/state['total']
+        layout.progress(factor=fraction,type='BAR',text=f"{state['phase']}  {fraction:.0%}")
+        layout.operator('live_nyirusu_naac.cancel',text='停止并恢复',icon='CANCEL')
+        return
     if getattr(job, "exporting", False):
         _line(layout,'骨架',job.rig.name,'ARMATURE_DATA')
         action=job.rig.animation_data.action if job.rig.animation_data else None
         _line(layout,'动作',action.name if action else '未绑定','ACTION')
-        _line(layout,'导出范围',_span(0,state['total']-1),'PREVIEW_RANGE')
-        layout.progress(factor=state["done"] / state["total"], type="BAR", text="导出采样")
+        _line(layout,'导出范围',_span(0,job.end),'PREVIEW_RANGE')
+        fraction=state['done']/state['total']
+        layout.progress(factor=fraction,type='BAR',text=f"{state['phase']}  {fraction:.0%}")
         layout.operator("live_nyirusu_naac.cancel", text="停止并恢复", icon="CANCEL")
         return
     _line(layout,'骨架',job.info['rig'],'ARMATURE_DATA')
@@ -287,6 +325,8 @@ def _progress(layout,job):
     publishing=bool(getattr(job,'reporting',False) or getattr(job,'player',None)
                     or phase=='存档原动作和复核动作')
     title='输出' if publishing else ('原动作' if not step else f'第 {step} 轮，共 {job.info["iterations"]} 轮')
+    if job.preparing is not None:
+        title='准备采样' if not step else f'准备第 {step} 轮复查'
     seconds=int(state['seconds'])
     _line(layout,title,f'{seconds//60:02d}:{seconds%60:02d}','TIME')
     box=layout.box()
@@ -296,11 +336,27 @@ def _progress(layout,job):
             return
         fraction=min(1.,max(0.,done/total))
         box.progress(factor=fraction,type='BAR',text=f'{name}  {fraction:.0%}')
-    if phase=='采样与复查':
+    if job.preparing is not None:
+        bar('准备进度',state['done'],state['total'])
+        box.label(text=phase,icon='TIME')
+    elif phase=='采样与复查':
         bar('采样',state['done'],state['total'])
-        bar('复查',job.measured,state['total'])
+        if job.review_setup:
+            prep=job.review_setup
+            bar(prep['phase'],prep['done'],prep['total'])
+        else:
+            bar('复查',job.measured,state['total'])
     else:
         bar(labels.get(phase,phase),state['done'],state['total'])
+    rate=state.get('frame_rate')
+    if rate:
+        text=f"{state['done']:,} / {state['total']:,} 帧"
+        left=round((state['total']-state['done'])/rate)
+        if left>0:
+            text+=f" · 本阶段约余 {left//60}:{left%60:02d}"
+        _line(box,text,f'{rate:.1f} 帧/秒')
+    if phase.startswith('采样') and job.info.get('simulated_meshes'):
+        box.label(text=f"保留 {job.info['simulated_meshes']} 个刚体网格参与模拟",icon='PHYSICS')
     row=layout.row()
     row.scale_y=1.25
     row.enabled=not job.cancel
@@ -321,8 +377,10 @@ def _result(layout,context,rig,state,ready):
         message=state['error'].strip().splitlines()[-1].split(': ',1)[-1]
         # Keep the short reason readable in a narrow sidebar.
         import textwrap
-        for line in textwrap.wrap(message,width=max(11,context.region.width//15),max_lines=3,placeholder='…'):
+        for line in textwrap.wrap(message,width=max(11,context.region.width//15)):
             box.label(text=line,translate=False)
+        if state.get('source_restored') and state.get('unchanged'):
+            box.label(text='已恢复原动作，原曲线未改动',icon='CHECKMARK')
         box.operator('wm.path_open',text='打开日志',icon='FILE_FOLDER').filepath=state['work']
         return
     if state.get("exported"):
@@ -333,6 +391,9 @@ def _result(layout,context,rig,state,ready):
     seconds=round(state['seconds'])
     duration=f'{seconds//60} 分 {seconds%60:02d} 秒' if seconds>=60 else f'{seconds} 秒'
     _line(box,title,duration,'CHECKMARK')
+    playback=state.get('playback')
+    if playback:
+        _line(box,playback['renderer']+'回放',f"{playback['seconds']:.1f} 秒",'RENDER_ANIMATION')
     if selected:
         action=rig.animation_data.action if rig and rig.animation_data else None
         active=action.name if action else ''
@@ -350,6 +411,14 @@ def _result(layout,context,rig,state,ready):
     brief=state.get('summary')
     if brief:
         before=state['before']
+        reference=before.get('warmup')
+        if reference:
+            _line(box,'原动作预热',reference['label'],'INFO')
+            if reference.get('notes'):
+                box.label(text='部分参考受限，详见报告运行记录',icon='INFO')
+        if brief.get('protected_drift'):
+            drift=brief['protected_drift']
+            _line(box,'保护帧偏差 · 容差内',f"{drift['peak_mm']:.4g} mm",'INFO')
         if brief.get('baseline_crossings'):
             _line(box,'F0 初始相交 · 见报告定位',f"{brief['baseline_crossings']:,} 对",'INFO')
         if brief.get('self_warning_frames') or before.get('self_warning_frames'):
@@ -509,16 +578,35 @@ def draw(layout,context,scan=None):
         primary.scale_y=1.45
         primary.operator('live_nyirusu_naac.repair',icon='PLAY').scan_only=False
         buttons.operator('live_nyirusu_naac.repair',text='仅检测',icon='VIEWZOOM').scan_only=True
+    source=_section(layout,'Warmup','原动作预热')
+    if source is not None:
+        col=source.column(align=True)
+        col.use_property_split=True
+        col.prop(opts,'source_vmd')
+        has_vmd=bool(opts.source_vmd.strip())
+        row=col.row()
+        row.enabled=has_vmd
+        row.prop(opts,'source_pmx')
+        has_pmx=has_vmd and bool(opts.source_pmx.strip())
+        row=col.row()
+        row.enabled=not has_pmx
+        row.prop(opts,'source_profile')
+        if has_pmx:
+            source.label(text='使用原始 PMX 骨架',icon='ARMATURE_DATA')
+        elif not has_vmd:
+            source.label(text='使用 Blender 原动作',icon='ACTION')
     surface_panel.draw(layout, context, rig, opts, ready)
     _result(layout,context,rig,repair.last,ready)
     advanced=_section(layout,'Options','高级设置')
     if advanced is not None:
+        _line(advanced,'F0 与区间外求值容差',f'{PROTECTED_MM:g} mm','LOCKED')
         col=advanced.column(align=True)
         col.use_property_split=True
         col.prop(opts,'fidelity',slider=True)
         col.prop(opts,'visual',slider=True)
         col.prop(opts,'motion_start')
         col.prop(opts,'sample_wait_ms')
+        col.prop(opts,'report_renderer')
         if configured and addon:
             advanced.prop(addon.preferences,'solver_path',text='求解器')
         advanced.label(text='报告目录')

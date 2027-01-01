@@ -9,20 +9,26 @@ from .anatomy import distance, CHAINS, finger_envelope
 from .guidance import palm
 
 
-def _support(x, lengths, pairs, radius, memory):
+def _support(x, lengths, pairs, radius, memory, guidance=None):
     if not len(pairs):
         return np.empty((len(x),0,10))
     lib = kernels()
     call = lib.cc_support
-    call.argtypes = [ct.c_int]*4 + [ct.c_double]*2 + [ct.c_void_p]*4
+    call.argtypes = [ct.c_int]*5 + [ct.c_double]*2 + [ct.c_void_p]*6
     call.restype = ct.c_int
     bounds = np.r_[0, np.cumsum(lengths)].astype(np.int32)
     pairs = np.ascontiguousarray(pairs, np.int32).reshape(-1,2)
     assert x.ndim == 3 and x.shape[2] == 3
     x = np.ascontiguousarray(x, np.float64)
     out = np.empty((len(x), len(pairs), 10), np.float64)
-    code = call(len(x),x.shape[1],len(lengths),len(pairs),radius,memory,
-                x.ctypes.data,bounds.ctypes.data,pairs.ctypes.data,out.ctypes.data)
+    count,indices,tracks=0,None,None
+    if guidance is not None:
+        mapping,values=guidance
+        if mapping.shape!=(len(pairs),) or values.shape!=(len(values),len(x),3):
+            raise ValueError('预热方向与运动分区或帧数不符')
+        count,indices,tracks=len(values),mapping.ctypes.data,values.ctypes.data
+    code = call(len(x),x.shape[1],len(lengths),len(pairs),count,radius,memory,
+                x.ctypes.data,bounds.ctypes.data,pairs.ctypes.data,indices,tracks,out.ctypes.data)
     if code:
         raise ValueError(f"运动分区几何数据不正确 ({code})")
     return out
@@ -65,15 +71,17 @@ def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45,
          *,bias=None,progress=None,free=None):
     """Active-set least squares; upper bounds are applied in pose space."""
     n,p = prev.shape
-    linear = jac/np.maximum(norm(jac)[:,None]*.016+1.15,1.e-6)
-    threshold = rhs/(norm(jac)*.016+1.15)
+    scale = norm(jac)*.016+1.15
+    linear = jac/scale[:,None]
+    threshold = rhs/scale
     linear *= weights[:,None]
     threshold *= weights
     x = prev.copy()
     H = reg+np.eye(p)*trust
     for step in range(7):
         if progress: progress(step,7)
-        active = np.einsum('ij,ij->i',linear,x[frame]) < threshold
+        current = np.einsum('ij,ij->i',linear,x[frame])
+        active = current < threshold
         a,b,f = linear[active],threshold[active],frame[active]
         e = H.copy()
         v = prev*trust
@@ -90,7 +98,7 @@ def _fit(jac, frame, rhs, reg, prev, weights, speed=5., accel=22., trust=.45,
             break
         # Restrict a Newton step so that crossing active sets does not oscillate.
         delta = xn-x
-        a0 = np.einsum('ij,ij->i',linear,x[frame])-threshold
+        a0 = current-threshold
         da = np.einsum('ij,ij->i',linear,delta[frame])
         cost = (delta*np.einsum('nij,nj->ni',e,delta)).sum()
         cost += speed*np.sum(np.diff(delta,axis=0)**2)+accel*np.sum(np.diff(delta,n=2,axis=0)**2)
@@ -208,7 +216,7 @@ class Parts:
             for k in range(5):
                 ids=[i for tag,i in d.tags.items() if tag.startswith(s+'Digit'+str(k))]
                 if ids:
-                    sel=d.weights[v][:,ids].sum(1)>.03
+                    sel=d.weights[np.ix_(v,ids)].sum(1)>.03
                     if sel.sum()>=3:
                         add(s+'Finger'+str(k),v[sel],hand,2)
                         covered|=sel
@@ -283,7 +291,7 @@ LIMITS={'Shoulder':10.,'Arm':26.,'Fore':22.,'Hand':19.,
 class MotionFit:
     """Each outer pass starts from the last *evaluated* skin and its poses."""
     def __init__(self,d,base,records,available,prior,step,*,protected,
-                 fidelity,visual,screen,previous_risks,repair_range):
+                 fidelity,visual,screen,previous_risks,repair_range,reference=None):
         self.d,self.base,self.step=d,base,step
         first,last=repair_range
         if not 1<=first<=last<d.n:
@@ -333,15 +341,22 @@ class MotionFit:
                     if any(k in controls_for(chain) for k in keys):
                         required.add(chain)
                         self.eligible[chain][t]=True
-                self.weights.setdefault(pair,np.zeros(d.n))[t]=e['priority']
+                if pair not in self.weights:
+                    self.weights[pair]=np.zeros(d.n)
+                self.weights[pair][t]=e['priority']
         self.needed={chain:mask.copy() for chain,mask in self.eligible.items()}
         for k,mask in self.eligible.items():
             self.eligible[k]=_width(mask,3)&self.editable
         self.active=sorted(required)
         self.keys=[key for chain in self.active for key in controls_for(chain) if key in enabled]
         self.width=len(self.keys)*3
+        self.intent={}
+        self.guidance=None
         if not self.width: return
         g.pairs(self.active)
+        if reference is not None:
+            self.intent=reference.contacts(records,self.weights)
+            self.guidance=reference.supports(g,self.intent)
         self.prior=prior
         self.slices={k:slice(j*3,j*3+3) for j,k in enumerate(self.keys)}
         self.units={}
@@ -436,6 +451,12 @@ class MotionFit:
                     _,view,_=self.screen.project(mid)
                     projected=np.einsum('tij,tkj->tki',view[tt],normal)*self.screen.factor
                     score2*=1.+self.visual*np.minimum(1.,norm(projected)**2)
+                if pair in self.intent:
+                    # A crossing gesture may exchange sides as it progresses.
+                    # Compare each bypass to the time-varying frozen relation.
+                    hint=self.intent[pair][tt]
+                    alignment=np.einsum('tij,tj->ti',normal,hint)
+                    score2+=rad**2*(norm(hint)[:,None]-alignment)
                 best=np.argmin(score2.sum(0)+score2.max(0))
                 route=normal[:,best]
                 steps=np.where(score[:,best]>.1)[0]
@@ -463,7 +484,9 @@ class MotionFit:
 
     def geometry(self,x):
         g,d=self.g,self.d
-        v=np.ascontiguousarray(d.x[:,g.index])
+        # Gather in frame-major order directly. Advanced indexing would first
+        # materialise a vertex-major copy as large as the whole motion.
+        v=np.take(np.asarray(d.x),g.index,axis=1)
         piv,units={},{}
         self.prediction={name:cur for name,(part,cur,ref,size) in self.landmarks.items()}
         for chain in self.active:
@@ -816,6 +839,11 @@ class MotionFit:
                     if e['kind']!='independent':
                         target=min(16.,target)
                     gain=1.65 if near else 2.1
+                hint=self.intent.get((e['a'],e['b']))
+                if hint is not None:
+                    # A local outward normal can point back into a deep
+                    # crossing. Keep its measured depth but temper opposition.
+                    gain*=max(.2,1.+min(0.,float(axis@hint[t])))
                 indices.append(t)
                 rows.append(row)
                 targets.append(target)
@@ -837,7 +865,7 @@ class MotionFit:
             report(0.)
             p,piv,units=self.geometry(x)
             report(.25)
-            results=_support(p,self.g.lengths,self.g.links,9.,7. if not inner else 3.)
+            results=_support(p,self.g.lengths,self.g.links,9.,7. if not inner else 3.,self.guidance)
             self._steer(p,results)
             del p
             report(.5)

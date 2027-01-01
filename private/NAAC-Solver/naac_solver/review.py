@@ -4,6 +4,7 @@ from collections import Counter,defaultdict
 from html import escape
 from pathlib import Path
 import json
+import time
 import numpy as np
 from . import CREDIT
 from .anatomy import EDGES,KINDS,LABELS,changed,label,repeat_warning
@@ -173,6 +174,11 @@ def pack_motion(frames):
     return [{k:v for k,v in row.items() if k!='projection'} for row in frames]
 
 
+def _csv_text(value):
+    # Spreadsheet readers must treat user-provided names as text.
+    return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
+
+
 def _csv(out,rows,intervals,history,frames,peaks,keys):
     fields='帧|部位|图距离|类别|策略|结果|处理状态|原等级|现等级|原面积cm²|现面积cm²|原间距mm|现间距mm|尝试轮次|甲|乙|世界Xmm|世界Ymm|世界Zmm|F0重复近距'
     def columns(e):
@@ -202,6 +208,18 @@ def _csv(out,rows,intervals,history,frames,peaks,keys):
     header='帧|最大位移mm|关节|最大旋转度|控制骨|位移一阶差分mm每帧|二阶差分mm每帧²|二阶差分关节'
     write_csv(out/'Motion.csv',header,(motion(r) for r in frames))
     write_csv(out/'Review.csv','排名依据|排名|'+header,([r['metric'],r['rank'],*motion(r)] for r in peaks))
+    drift_rows = []
+    for step in history:
+        drift = step.get('protected_drift')
+        if not drift:
+            continue
+        if drift['mesh_frame'] is not None:
+            drift_rows.append([step['step'], drift['mesh_frame'], '主体顶点', '', drift['mesh_mm'], ''])
+        for row in drift['bones']:
+            space = '世界姿态' if row['space'] == 'pose' else '局部变换'
+            drift_rows.append([step['step'], row['frame'], space, _csv_text(row['bone']), row['mm'], row['degrees']])
+    if drift_rows:
+        write_csv(out/'ProtectedDrift.csv','轮次|峰值帧|检查项|骨骼|最大偏移mm|该帧转角度',drift_rows)
 
 def _pending(e):
     return (not e['static_near'] and e['after'] in ('穿模','危险距离')
@@ -225,13 +243,10 @@ def _warning_report(folder, out, best, cam):
             xy = projection.screen(np.asarray(row['midpoint']), row.get('frame', 0), 0)
             row['screen'] = (xy.astype(float) / 16.).tolist()
 
-    def text(value):
-        # Spreadsheet readers must treat user-provided mesh and material names as text.
-        return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
     def faces(r):
         for side in ('a', 'b'):
-            yield text(r['object_'+side])
-            yield text(r['material_'+side])
+            yield _csv_text(r['object_'+side])
+            yield _csv_text(r['material_'+side])
             yield r['polygon_'+side]
             yield r['triangle_'+side]
     write_csv(out/'InitialCrossings.csv',
@@ -240,7 +255,7 @@ def _warning_report(folder, out, best, cam):
     write_csv(out/'SelfWarnings.csv',
               '轮次|帧|部位|新增对数|加重对数|示例对象甲|三角面甲|示例对象乙|三角面乙|世界Xmm|世界Ymm|世界Zmm|示例F0交线mm|示例当前交线mm',
               ([r['step'], r['frame'], r['name'], r['new'], r['worse'],
-                text(r['object_a']), r['triangle_a'], text(r['object_b']), r['triangle_b'],
+                _csv_text(r['object_a']), r['triangle_a'], _csv_text(r['object_b']), r['triangle_b'],
                 *r['midpoint'], r['previous'], r['length']] for r in later))
     return dict(initial=initial, later=later)
 
@@ -293,6 +308,10 @@ def _markdown(info,history,rows,intervals,peaks,warnings):
                          f"共使用 {coverage['ray_casts']:,} 条射线辅助选择表面。")
         if issues:
             lines.append('建议在 Blender 的「蒙皮绑定」中复核' + '、'.join(issues) + '。')
+    drift = [f"- 第 {h['step']} 轮有 {h['protected_drift']['message']}" for h in history if h.get('protected_drift')]
+    if drift:
+        lines += ['', '## 保护帧求值偏差', '', *drift, '',
+                  '[偏差明细](ProtectedDrift.csv)列出各轮主体顶点和各骨骼的最大偏移、对应帧及骨骼转角。']
     initial, later = warnings['initial'], warnings['later']
     if initial or later:
         lines+=['', '## 网格警告', '']
@@ -348,6 +367,15 @@ def _markdown(info,history,rows,intervals,peaks,warnings):
     run_line+='（含后台进程启动、关键帧写入与数据通信，不含回放渲染与报告打包）'
     run_line+=('。' if scan_only else f"，结束原因：{history[-1]['reason']}。")
     lines+=['',run_line]
+    playback=info['playback']
+    lines+=['',f"回放以{playback['renderer']}生成，用时 {playback['seconds']:.2f} 秒，"
+              f"平均每秒生成 {playback['render_fps']:.1f} 帧。"
+              f"帧图保存和视频封装用时 {playback['publish_seconds']:.2f} 秒。"]
+    if info.get('warmup'):
+        ref=info['warmup']
+        lines+=['',f"原动作预热采用 {ref['label']}，耗时 {ref['seconds']:.2f} 秒。"
+                f"共 {ref['frames']} 帧获得可用方向，首轮向 {history[0].get('guided_pairs',0)} 组穿模提供方向参考。"]
+        lines.extend('提示：'+s for s in ref['notes'])
     if scan_only:
         lines+=['',f"在统计区间 {span} 内，重点接触按「帧 × 部位对」计数：共检出重点穿模 {end['cross']['pairs']} 组（其中腋下 {end['axilla']['pairs']} 组）、危险近距 {end['danger']['pairs']} 组、观察区 {end['watch']['pairs']} 组；解剖图距大于 2 的跨部位组合包含 {end['far_cross']['pairs']} 组穿模与 {end['far_danger']['pairs']} 组危险近距。"]
     else:
@@ -440,6 +468,8 @@ def publish(folder,last,*,progress=None):
     custom=info['range_mode']=='CUSTOM'
     start,stop=window if custom else (info['motion_start'],info['end'])
     history=[load(folder/str(i)/'Metrics.json') for i in range(last+1)]
+    if 'warmup' in history[0]:
+        info['warmup']=history[0]['warmup']
     best=info['best']
     if best!=last:
         raise ValueError('回放动作与最后完成复查的轮次不一致')
@@ -491,9 +521,13 @@ def publish(folder,last,*,progress=None):
     warnings=_warning_report(folder,out,best,cam)
     info['playback']={k:cam[k] for k in ('frames','width','height','fps','ext','renderer','seconds')}
     info['playback']['columns']=cam.get('columns',2)
+    info['playback']['workers']=cam.get('workers',1)
+    info['playback']['render_fps']=cam['frames']/max(cam['seconds'],1.e-6)
     frames_path=folder/'Frames'
     images=((frames_path/f"{t:06d}.{cam['ext']}").read_bytes() for t in range(base.n))
+    media_start=time.perf_counter()
     info['playback'].update(publish_media(out,cam,images,progress))
+    info['playback']['publish_seconds']=time.perf_counter()-media_start
     info['scale']=base.scale
     if best and info['preview']:
         with np.load(folder/str(best)/'Edits.npz') as z:
@@ -541,13 +575,14 @@ def publish(folder,last,*,progress=None):
     _csv(out,rows,intervals,history,frames,peaks,keys)
     timing_fields=('evaluate','mesh','pose_camera','between_ticks','batches','requested_wait','scheduler_overhead')
     scan_fields=('workers','initial_seconds','initial_hits','peak_records','contacts','baseline','patches','records')
-    write_csv(out/'Timing.csv','轮次|帧数|采样总秒|切帧及依赖图秒|网格秒|骨骼及镜头秒|计时器间隔秒|批次数|请求等待秒|调度额外秒|并行复查秒|下一轮求解与读写秒|采样完成后复查秒|BVH构建累计秒|BVH更新累计秒|复查线程数|F0检测秒|F0命中数|单帧返回记录峰值|接触检测累计秒|基准匹配累计秒|穿入面积累计秒|汇总及标记累计秒',
+    write_csv(out/'Timing.csv','轮次|帧数|采样总秒|切帧及依赖图秒|网格秒|骨骼及镜头秒|计时器间隔秒|批次数|请求等待秒|调度额外秒|并行复查秒|下一轮求解与读写秒|采样完成后复查秒|BVH构建累计秒|BVH更新累计秒|复查线程数|F0检测秒|F0命中数|单帧返回记录峰值|接触检测累计秒|基准匹配累计秒|穿入面积累计秒|汇总及标记累计秒|其中原动作预热秒|提供方向参考组数',
               ([s['step'],s['samples'],s['capture_seconds'],
                 *(s['capture_detail'][k] for k in timing_fields),
                 s['scan_seconds'],s['solve_seconds'],s['review_tail_seconds'],
                 *[sum(s['bvh'][prefix+key] for prefix in ('','area_'))/1.e9
                   for key in ('build_ns','refit_ns')],
-                *(s.get('scan_detail',{}).get(k) for k in scan_fields)] for s in history))
+                *(s.get('scan_detail',{}).get(k) for k in scan_fields),
+                s.get('warmup',{}).get('seconds',0.),s.get('guided_pairs',0)] for s in history))
     by_frame=[[] for _ in original]
     for e in rows: by_frame[e['frame']].append(e)
     plot=[[max((v['area']*.01 for v in frame.values() if v['policy']=='strict'),default=0.)

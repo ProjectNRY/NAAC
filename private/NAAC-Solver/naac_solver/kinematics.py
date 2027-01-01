@@ -75,6 +75,7 @@ class Sample:
             self.weights, self.roles, self.parents = z['weights'], z['roles'], z['parents']
             self.scale = float(z['scale'])
             self.world, self.rest = z['world'], z['rest']
+            self.bone_lengths = z.get('bone_lengths')  # Optional in earlier v3 captures.
         with np.load(src/('Prefix.npz' if prefix else 'Pose.npz')) as z:
             self.pose, self.basis = z['pose'], z['basis']
         if prefix:
@@ -106,7 +107,8 @@ class Sample:
         return ((self.x[0]-p)@v)/max(v@v, 1e-8)
 
     def assert_same(self, other):
+        from naac_frames import check_vertex_drift
         if (self.x.shape!=other.x.shape or not np.array_equal(self.f[0], other.f[0]) or
-            not np.array_equal(self.region, other.region) or not np.array_equal(self.bones, other.bones) or
-            not np.allclose(self.x[0], other.x[0], atol=1.e-4, rtol=0)):
+            not np.array_equal(self.region, other.region) or not np.array_equal(self.bones, other.bones)):
             raise ValueError("两次采样的主体、骨架或起始姿态不同")
+        check_vertex_drift(self.x[0], other.x[0], 0)

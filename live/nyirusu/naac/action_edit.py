@@ -105,6 +105,24 @@ def bind(rig,act,identifier):
     ad.action_slot=next(slot for slot in act.slots if slot.identifier==identifier)
 
 
+def reference_timing(rig, action, identifier):
+    """A few original key times distinguish import padding from a retimed VMD."""
+    bag=channelbag(action,identifier)
+    result={}
+    for pb in rig.pose.bones:
+        role=control(pmx_name(pb))
+        if not role or 'Digit' in role:
+            continue
+        prop='location' if role.endswith('IK') else (
+            'rotation_quaternion' if pb.rotation_mode=='QUATERNION' else 'rotation_euler')
+        curve=bag.fcurves.find(pb.path_from_id(prop),index=0)
+        if curve is None or len(curve.keyframe_points)<2:
+            continue
+        pts=curve.keyframe_points
+        result[role]=[len(pts),pts[0].co.x,pts[1].co.x,pts[-1].co.x]
+    return result
+
+
 def describe(rig,action,identifier,end):
     bag=channelbag(action,identifier)
     controls,skipped={},{}

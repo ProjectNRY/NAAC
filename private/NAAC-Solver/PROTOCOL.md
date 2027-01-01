@@ -12,7 +12,7 @@ Each job uses its own isolated directory. File paths may contain spaces and Unic
 
 ### Subcommands
 
-- **`check`**: Prints JSON reporting the solver version, protocol version, and native library ABI (`0.9.5` uses protocol `3` and ABI `4`).
+- **`check`**: Prints JSON reporting the solver version, protocol version, and native library ABI (`0.9.7` uses protocol `3` and ABI `5`).
 - **`skin-check <Capture> [--candidate <OtherCapture>]`**: Compares CPU linear blend skinning against Blender's actual evaluated meshes. By default, predicts every frame from F0; when `--candidate` is supplied, predicts each candidate frame from the corresponding frame of the original capture. Prints RMSE and peak error (mm), unbound vertex count, skin limits, and estimated time per frame. Read-only diagnostic tool.
 - **`inspect <Frame.npz> <Frame.json>`**: Reads F0 and optionally a second pose, writing intersecting faces and proximity groups to `Frame.json`. Required keys: `positions`, `faces`, `weld`, `regions`, `objects`, `triangle_ids`. Two-frame requests must also supply `frame`, `subframe`, `scale`, `bones`, `aliases`, `control_roles`, `parents`, `pose`, and `basis`.
 - **`analyze <Capture> [--motion-start 1]`**: Generates `Recheck/` tables from a completed capture directory. Optional flags: `--save-hits`, `--spacing 1.35`, `--threshold 0`, `--workers 6`, and `--no-priority` (when no armature is present).
@@ -33,7 +33,7 @@ All coordinates are in world-space millimeters. Frame indices are 0-based and al
 | `FaceRanges.npy` | `int64 [T, 2]` giving `[byte_offset, record_count]` per frame |
 | `FaceDeltas.bin` | Little-endian `int32` records read by byte offset: if `record_count > 0`, each record stores `[face_id, v0, v1, v2]`; if `0`, reuse F0 faces; if `-1`, read a full `F × 3` face table |
 | `Surface.npz` | `weld [V]`, plus `regions`, `objects`, `triangle_ids`, `materials`, and optional evaluated F0 polygon indices `polygon_ids`, each of shape `[F]` |
-| `Weights.npz` | `weights [V, B]`, `bones`, `aliases`, `roles`, `control_roles`, `deform`, `parents [B]`, `rest [B, 4, 4]`, `world [4, 4]`, `scale`, and `skin_limits` |
+| `Weights.npz` | `weights [V, B]`, `bones`, `aliases`, `roles`, `control_roles`, `deform`, `parents [B]`, `rest [B, 4, 4]`, `world [4, 4]`, `scale`, `skin_limits`, and optional rest lengths `bone_lengths [B]` in armature units |
 | `Pose.npz` | `pose` and `basis [T, B, 4, 4]` (world-space and local-space bone transforms) |
 | `Guidance.npz` | Optional reference camera `matrices [T, 3, 4]` and `near [T]` |
 
@@ -61,8 +61,25 @@ During execution:
 
 - `Worker.json` reports the active pass and progress.
 - Each pass outputs `Metrics.json`, `Pairs.json`, `Patches.json`, and `Overlay.npz`.
+- When drift at F0 or outside the repair range is nonzero and at most 1 mm, `protected_drift` in `Metrics.json` records the affected frame count, peak displacement in mm, and each bone's angle in degrees at its peak. Each pass uses the original bone lengths, with a 100 mm reference radius for older captures without lengths.
 - Next-pass `Edits.npz` provides `[T, 3]` per-role local rotation vectors (radians) or world-space IK translations (millimeters), all relative to the original action.
 - Report generation also reads action names, fingerprints, bone channels, per-pass `Keys.json`, and the final adopted pass index `best`.
+
+### Original motion warm-up
+
+Only repair pass zero reads the optional job-level `WarmupInput.json`, after the original capture is complete. The `vmd` and `pmx` fields are absolute paths or empty strings. The `profile` field accepts `AUTO` or one of `Kid / Girl / Maid / Miss / Lady / Boy / Lad / Male`. PMX requires VMD and overrides the profile. Optional `timing` lists key count, first, second and last frame per control role. The default uses the Blender action with automatic proportions. Scan-only jobs skip this step.
+
+The solver atomically publishes `0/Reference.npz` with the original action fingerprint in `source_hash` and `version` set to 1. P counts pairs on different chains and J counts reference joints.
+
+| Field | Meaning |
+| --- | --- |
+| `joints`, `positions_mm [T,J,3]` | Joint names and positions mapped to target world space |
+| `axes [T,3,3]` | Chest basis with left, up and forward columns |
+| `pairs [P,2]`, `relative_mm [T,P,3]` | Region pairs and A minus B in the chest frame |
+| `confidence [T,P,3]` | Confidence per frame, pair and local axis |
+| `direction [T,P,3]`, `budget_mm` | World separation preference with length encoding weight, and a cost limit |
+
+Subsequent proposals use only the fixed pairs, directions and cost limit. Missing target anchors yield an empty pair list and geometric solving. Input paths stay in the warm-up request. Pass-zero `Metrics.json` and the report's `Action.json` include a `warmup` summary with mode, elapsed time, usable frames and notes. Each proposing pass records `guided_pairs`, counting penetrations offered guidance by frame and region pair.
 
 ### Streaming Mode (`--stream`)
 

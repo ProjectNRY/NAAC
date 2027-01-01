@@ -13,7 +13,7 @@ from .naac_frames import FaceWriter, FORMAT
 
 def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, on_finish=None,
             camera=None, stream=None, check_baseline=True, program=None,
-            stage=None, sample_wait_ms=50, on_surface=None):
+            stage=None, sample_wait_ms=0, on_surface=None):
     import bpy
     scene, project = context.scene, bpy.data.filepath
     if context.mode != 'OBJECT' or (context.screen and context.screen.is_animation_playing):
@@ -53,14 +53,17 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
     try:
         if original != (0, 0.):
             scene.frame_set(0)
-        obj = stage.surface(context) if stage else BodySurface(context, rig=rig)
+        obj = stage.surface(context, capture=True) if stage else BodySurface(context, rig=rig)
         meta['coverage'] = obj.coverage
         if on_surface:
             on_surface(obj.coverage)
         if stage:
-            meta.update(disable_rigid_body=stage.disable_rigid_body, mute_other_meshes=stage.mute_other_meshes,
+            meta.update(f0_peak_mm=stage.f0_peak_mm,
+                        skipped_uv=stage.skipped_uv,simulated_meshes=stage.simulated_meshes,
+                        disable_rigid_body=stage.disable_rigid_body, mute_other_meshes=stage.mute_other_meshes,
                         hidden_meshes=stage.hidden, muted_meshes=stage.muted, fallback=stage.fallback)
         weld = obj.weld
+        baseline = None
         if check_baseline:
             baseline = bridge.inspect(obj, weld, program=program)
             bridge.save(out / "Baseline.json", baseline)
@@ -130,7 +133,9 @@ def capture(context, directory, end=0, *, rig=None, guard=None, progress=None, o
                 timings['pose_camera']+=time.perf_counter()-measured
                 cursor += 1
             triangles.flush()
-            if stream and not prefix and 90<=cursor<=end:
+            # Joint classification is provisional until the final full pose
+            # check. Start the worker early on slow rigs and short actions.
+            if stream and not prefix and 16<=cursor<=end:
                 prefix=cursor
                 track.save(out,prefix=prefix)
                 stream(cursor)

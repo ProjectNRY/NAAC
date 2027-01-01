@@ -26,7 +26,7 @@ def kernels():
         raise RuntimeError(f"{path.name} 缺少求解接口，请重新安装 NAAC-Solver 包")
     lib.cc_version.argtypes = []
     lib.cc_version.restype = ct.c_int
-    if lib.cc_version() != 4:
+    if lib.cc_version() != 5:
         from . import __version__
         raise RuntimeError(f"{path.name} 与 NAAC-Solver {__version__} 不匹配")
     return lib

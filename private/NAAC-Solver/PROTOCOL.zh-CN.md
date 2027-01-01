@@ -12,7 +12,7 @@ python -I -B NAACSolver.py --protocol 3 <命令>
 
 ### 子命令
 
-- **`check`**：以 JSON 格式输出程序版本、文件协议版本及原生动态库 ABI 版本（0.9.5 使用协议 `3` 与 ABI `4`）。
+- **`check`**：以 JSON 格式输出程序版本、文件协议版本及原生动态库 ABI 版本（0.9.7 使用协议 `3` 与 ABI `5`）。
 - **`skin-check <采样目录> [--candidate <候选采样目录>]`**：将 CPU 线性蒙皮估算结果与 Blender 实际求值网格进行对照。默认从 F0 推算全部帧；指定 `--candidate` 时，则由原动作各帧推算同帧的候选网格。输出均方根误差与峰值误差（毫米）、未绑定顶点数、形变限制及单帧估算耗时。该命令为只读评估工具。
 - **`inspect <Frame.npz> <Frame.json>`**：读取 F0 及可选的当前姿态，将相交面与近距分组写入 `Frame.json`。必须提供 `positions`、`faces`、`weld`、`regions`、`objects` 与 `triangle_ids`；双帧检查时还须提供 `frame`、`subframe`、`scale`、`bones`、`aliases`、`control_roles`、`parents`、`pose` 与 `basis`。
 - **`analyze <采样目录> [--motion-start 1]`**：针对已完成的采样目录生成 `Recheck/` 复查表格。可选参数包括 `--save-hits`、`--spacing 1.35`、`--threshold 0`、`--workers 6`，无骨架数据时可附加 `--no-priority`。
@@ -33,7 +33,7 @@ python -I -B NAACSolver.py --protocol 3 <命令>
 | `FaceRanges.npy` | `int64 [T, 2]`，每帧记录 `[字节偏移, 记录数]` |
 | `FaceDeltas.bin` | 按字节偏移读取小端序 `int32` 数据：记录数为正时，每条记录包含 `[面编号, v0, v1, v2]`；为 `0` 时沿用 F0 面表；为 `-1` 时读取完整的 `F × 3` 面表 |
 | `Surface.npz` | `weld [V]`，以及 `regions`、`objects`、`triangle_ids`、`materials` 和可选的 F0 求值网格面号 `polygon_ids`，后五项形状均为 `[F]` |
-| `Weights.npz` | `weights [V, B]`、`bones`、`aliases`、`roles`、`control_roles`、`deform`、`parents [B]`、`rest [B, 4, 4]`、`world [4, 4]`、`scale` 与 `skin_limits` |
+| `Weights.npz` | `weights [V, B]`、`bones`、`aliases`、`roles`、`control_roles`、`deform`、`parents [B]`、`rest [B, 4, 4]`、`world [4, 4]`、`scale`、`skin_limits`，以及可选的静置骨长 `bone_lengths [B]`（骨架空间单位） |
 | `Pose.npz` | `pose` 与 `basis [T, B, 4, 4]`，分别为骨骼的世界变换矩阵与局部变换矩阵 |
 | `Guidance.npz` | 可选的参考相机投影数据：`matrices [T, 3, 4]` 与 `near [T]` |
 
@@ -61,8 +61,25 @@ python -I -B NAACSolver.py --protocol 3 <命令>
 
 - `Worker.json`：记录当前轮次与实时进度。
 - 每轮交付文件：`Metrics.json`、`Pairs.json`、`Patches.json` 与 `Overlay.npz`。
+- F0 及选区外出现不超过 1 mm 的求值偏差时，`Metrics.json` 的 `protected_drift` 记录偏差帧数、峰值毫米数和各骨骼峰值帧的转角（度）。各轮使用原动作的骨长，旧采样缺少骨长时采用 100 mm 参考半径。
 - 下一轮修正量文件 `Edits.npz`：按控制骨角色提供 `[T, 3]` 的局部旋转向量（弧度）或世界空间 IK 位移（毫米），所有修正量均相对于原动作计算。
 - 报告生成阶段还会读取动作名称、动作指纹、骨骼通道映射、各轮 `Keys.json` 以及最终采纳的轮次编号 `best`。
+
+### 原动作预热
+
+只有第 0 轮修复在原始采样完整后读取任务根目录的可选 `WarmupInput.json`。字段 `vmd`、`pmx` 为绝对路径或空字符串，`profile` 为 `AUTO` 或 `Kid / Girl / Maid / Miss / Lady / Boy / Lad / Male` 之一。PMX 依赖 VMD 并覆盖体型。可选的 `timing` 按控制骨角色记录关键帧数量、首帧、第二帧及末帧。缺省时使用 Blender 原动作与自动体型。仅检测跳过整个步骤。
+
+预热以原子替换方式发布 `0/Reference.npz`。其中 `source_hash` 与任务动作指纹一致，`version` 为 1。设 P 为跨链部位对数，J 为参考关节数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `joints`、`positions_mm [T,J,3]` | 参考关节名与映射到目标角色世界坐标的位置 |
+| `axes [T,3,3]` | 胸部坐标系，列方向依次为角色左、上、前 |
+| `pairs [P,2]`、`relative_mm [T,P,3]` | 各部位对及胸部坐标系中的甲减乙位置差 |
+| `confidence [T,P,3]` | 按帧、部位对和局部轴计算的置信度 |
+| `direction [T,P,3]`、`budget_mm` | 世界空间分离方向，长度为引导权重，另存代价上限 |
+
+后续修复轮次只需要固定的部位对、方向和代价上限。缺少目标定位骨时部位对为空，跳过方向引导。源文件路径仅在预热输入中使用。第 0 轮 `Metrics.json` 和报告 `Action.json` 的 `warmup` 记录预热方式、耗时、有效帧数和提示。每轮 `guided_pairs` 按帧和部位对累计提供参考的穿模组数。
 
 ### 流式复查模式（`--stream`）
 

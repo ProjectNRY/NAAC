@@ -12,22 +12,28 @@ Each release provides two cross-platform ZIP packages shared by Windows x64 and 
 
 | Package | Contents |
 | --- | --- |
-| `NAAC-Plugin-0.9.5.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
-| `NAAC-Solver-0.9.5.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
+| `NAAC-Plugin-0.9.7.zip` | Blender sidebar panel, body scope check, frame sampling, action write-back, and action reconstruction |
+| `NAAC-Solver-0.9.7.zip` | Exact collision detection, motion solver, and offline interactive comparison report |
 
 ### Installation Steps
 
 1. In Blender 4.4 or newer, install and enable **MMD Tools**.
-2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.5.zip`, and enable the add-on.
+2. Open **Preferences → Add-ons → Install from Disk**, select `NAAC-Plugin-0.9.7.zip`, and enable the add-on.
    - With only NAAC-Plugin installed, you can check body scope, export captures, and reconstruct actions from existing reports under **Tools** (`工具`).
-3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.5.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
+3. To enable exact collision detection and automatic repair, extract the matching version of `NAAC-Solver-0.9.7.zip` to a dedicated directory while keeping the entire `NAACSolver` folder intact.
 4. In either the add-on preferences or the sidebar's **Solver** (`求解器`) field, select `NAACSolver.py`. The solver automatically loads `NAACSolver.dll` on Windows or `NAACSolver.so` on Linux using Blender's bundled Python and NumPy.
 
 If your installation package already bundles `live_nyirusu_naac/NAACSolver/NAACSolver.py` (for example, a merged package built with `tools/merge.py`), skip steps 3–4 and leave the solver path empty for automatic detection. A manually configured path always takes precedence; clearing it restores automatic lookup.
 
 ### Upgrading
 
-Before upgrading, stop or finish any active job, close and restart Blender, and then replace both the plugin and the solver with matching versions.
+Stop or finish any active job, disable NAAC-Plugin, update the plugin and solver to matching versions, then enable the plugin again. If you overwrite an enabled add-on, Preferences may show the new version while the sidebar still runs the old code.
+
+If the sidebar looks outdated or asks you to fix the reference mesh first (`请先处理基准网格`), check the installation. Since 0.9.3, intersections present at F0 are reported without requiring model edits.
+
+1. Save your work, quit all Blender processes, and reopen the Blender installation you updated. In 0.9.5, **Tools** (`工具`) includes **Export Last Report** (`导出最后一次报告`). From 0.9.6 onward, the sidebar title shows the running version.
+2. If the mismatch persists, note the **File** path in **Preferences → Add-ons → NAAC-Plugin**, uninstall the add-on and quit Blender. Look for remaining `live_nyirusu_naac` folders at that path and under `addons` in any custom script directories. Move leftover copies outside Blender's script directories for safekeeping.
+3. Open Blender and install a single copy using the steps above. Leave the solver path blank for a merged package or select the matching `NAACSolver.py` for a separate solver.
 
 ## Quick Start and Workflow
 
@@ -48,6 +54,22 @@ Open **Surface bindings** (`蒙皮绑定`) and click **Check F0 coverage** (`检
 
 Check F0 coverage again after editing. Rules persist on the armature when the project is saved and can be disabled individually. For recognition issues, use **Export last coverage** (`导出上次覆盖明细`) to share `Surface.json`. A full scan also writes the file to the report directory. The **F0 coverage** section of the report lists the materials actually used.
 
+The head and neck have separate directional coverage readings. Even if all nine skull sections are hit, one side of the head can remain open. Each candidate slot shows the average direct weight to the skull bone. If the outer face cannot be confirmed, check whether hair displaced the face and adjust the bindings. For models that omit the scalp under the hair, bind a proxy mesh to the head bone and include that mesh or a vertex group in the head selection.
+
+### Original motion warm-up (`原动作预热`)
+
+When a hand is inside the torso, the closest exit can be behind the character. Warm-up uses the original hand position relative to the chest to help choose a direction. Both file fields are optional.
+
+| Available material | Sidebar settings | Reference |
+| --- | --- | --- |
+| Original VMD and the PMX it was authored on | Choose VMD first, then PMX | Replay VMD on the original skeleton. The body selector is disabled. |
+| VMD only | Leave PMX empty | Replay the VMD on the selected reference skeletons. |
+| Blender action only | Leave both paths empty | Transfer evaluated bone orientations to the reference skeletons. |
+
+**Source body proportions** (`原动作适配体型`) describes the character the motion was made for. Choose a matching preset if known. **Auto** combines eight skeletons and neighbouring frames, reducing guidance where they disagree. A VMD alone cannot uniquely identify the original proportions.
+
+Warm-up runs once before the first repair proposal. All passes reuse the result. Scan-only jobs skip this step. NAAC reads the files outside Blender and omits the files and their paths from reports. The run record shows the source mode, usable frames, estimated timing and limitations. Check key moments manually for rearranged clips or custom IK.
+
 ### Repair Range (`修正范围`)
 
 The **Task Settings** (`任务配置`) section is expanded by default:
@@ -61,9 +83,13 @@ Every pass still performs full-body verification from F0 through the scene end f
 
 - When using a custom range, primary panel and report summaries cover only the selected range. Contacts on other frames remain available under **Contact Details → Outside Repair Range** (`碰撞明细 → 修正范围外`) and are marked **Review Only** (`仅复查`).
 - **Statistics Start Frame** (`统计起帧`) under **Advanced Settings** (`高级设置`) controls whole-motion statistical summaries independently; placing it after the custom range does not prevent repairing the selected range.
-- F0 and all frames outside the selected range are strictly protected. If keyframe insertion or Bézier handle coupling alters any keyframe or integer-frame pose outside the selected range, the job halts and reports the affected channels or frames.
+- At F0 and outside the repair range, keyframes, handles, and integer-frame control curve values must match exactly. Each pass compares the evaluated bones and body vertices against the original action. Differences up to **1 mm** produce a warning and a `ProtectedDrift.csv` report. Larger displacements or changes to triangle indices stop the repair and identify the affected frame.
 
 ### Temporary Sampling Scene
+
+The preparation bar tracks scene duplication, F0 evaluation, weights, seam matching, topology analysis, coverage and sampling setup. Blender may pause during a large scene copy. Repair jobs also show original motion calibration before the first solve.
+
+When rigid body simulation is enabled, each repair pass starts with a fresh copy of the source scene and reuses the original skin selection. Advanced Settings shows the active displacement tolerance. If F0 exceeds it, the panel and log identify the peak displacement, object and evaluated vertex index. Modifiers can change vertex numbering relative to Edit Mode.
 
 Sampling runs inside a temporary duplicate scene in the foreground window so your original scene remains untouched; you do not need to save your project beforehand. When the job completes or stops, Blender returns to your original scene and removes temporary datablocks.
 
@@ -71,7 +97,7 @@ Saving the project, loading another `.blend` file, or disabling the add-on termi
 
 ## Main Actions and Tools
 
-- **Detect & Repair** (`检测并修复`): Checks F0, then iteratively samples, reviews, and repairs through the scene end frame. The final pass that completes full-range verification is adopted. Afterward, use **Original** (`原动作`) and **Repaired** (`修复版`) to toggle between actions; if auto-apply was unchecked, click **Apply Repaired** (`应用修复版`) first.
+- **Detect & Repair** (`检测并修复`): Samples from F0 through the scene end frame. The background worker uses the original F0 as a reference and skips existing intersecting triangle pairs during each repair pass. The final pass that completes full-range verification is adopted. Afterward, use **Original** (`原动作`) and **Repaired** (`修复版`) to toggle between actions; if auto-apply was unchecked, click **Apply Repaired** (`应用修复版`) first.
 - **Scan Only** (`仅检测`): Runs full-range collision detection and exports a report without altering the configured iteration count for future repairs or creating a repaired action.
 - **Stop & Restore** (`停止并恢复`): Cancels the running job. If neither the scene nor the active action was externally changed, Blender restores the original action and playhead position.
 - **Tools** (`工具`):
@@ -97,7 +123,8 @@ Saving the project, loading another `.blend` file, or disabling the add-on termi
 - **Deviation Constraint** (`偏离约束`, default: `0.35`, range: `0.00–1.00`): Controls cumulative bone rotation and 3D translation drift relative to the original action. Setting `0` constrains only the per-pass delta.
 - **Projection Weight** (`投影权重`, default: `1.00`, range: `0.00–3.00`): Preserves relative joint and two-hand screen-space relationships seen from the reference camera. Set to `0` to disable projection guidance while still checking the whole body.
 - **Statistics Start Frame** (`统计起帧`, default: `1`): Sets the starting frame for segmented whole-motion statistics without affecting which frames are checked.
-- **Inter-Batch Sampling Wait (ms)** (`采样批次间等待（毫秒）`, default: `50`, range: `0–200`): Pause duration inserted between sampling batches to keep the Blender UI responsive. Setting `0` disables intentional pauses without affecting per-frame detection accuracy.
+- **Inter-Batch Sampling Wait (ms)** (`采样批次间等待（毫秒）`) defaults to `0` and accepts values from `0` to `200`. Blender handles input between batches. Increase this value to allow more time for interaction. The panel estimates throughput and time remaining for the current stage.
+- **Report playback** (`报告回放`) defaults to parallel background rendering. After verification and action archiving, Blender returns to the source scene. The solver renders every frame at 768 × 960 for a scan or 1536 × 960 for a comparison and preserves the original video frame rate. Choose **Blender Workbench** for studio lighting in the temporary scene. Both modes use the same framing and overlay coordinates. The report lists rendering speed and playback frame rate separately.
 - **Report Directory** (`报告目录`, default: `//NAAC`): Parent folder where each run creates its own timestamped subdirectory. Large intermediate files are written to temporary storage and released when the job finishes.
 
 ## F0 Reference, Mesh Reading, and Report Walkthrough

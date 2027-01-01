@@ -119,10 +119,10 @@ class BaselineCrossings:
             active = raw[~muted]
             # The proxy solver groups the hip with the torso. A baseline contact
             # can constrain regression but must not by itself request a gap.
-            for i, j in zip(raw['i'][muted], raw['j'][muted]):
+            ii, jj = raw['i'][muted], raw['j'][muted]
+            mixed = self.regions[ii] != self.regions[jj]
+            for i, j in zip(ii[mixed], jj[mixed]):
                 a, b = self.regions[i], self.regions[j]
-                if a == b:
-                    continue
                 pair = tuple(sorted('Torso' if r == 'Hip' else str(r) for r in (a,b)))
                 if pair[0] != pair[1]:
                     guards.add(pair)
@@ -205,12 +205,15 @@ class Detector:
                 faces.min() < 0 or faces.max() >= len(self.weld) or self.weld.min() < 0 or
                 self.weld.max() >= len(self.weld)):
             raise ValueError("无效的主体网格索引")
-        t = self.weld[faces]
-        e = np.column_stack((t.ravel(), t[:, [1, 2, 0]].ravel()))
-        e = np.unique(np.vstack([e, e[:, ::-1]]), axis=0)
+        t = self.weld[faces].astype(np.int64)
+        a, b = t.ravel(), t[:, [1, 2, 0]].ravel()
+        # Integer codes retain lexicographic neighbour order without sorting
+        # a two-column structured array on every pass.
+        size = len(self.weld)
+        edges = np.unique(np.concatenate((a*size+b,b*size+a)))
         self.ind = np.zeros(len(self.weld) + 1, dtype=np.int32)
-        self.ind[1:] = np.bincount(e[:, 0], minlength=len(self.weld)).cumsum()
-        self.edges = np.ascontiguousarray(e[:, 1], dtype=np.int32)
+        self.ind[1:] = np.bincount(edges//size, minlength=size).cumsum()
+        self.edges = np.ascontiguousarray(edges%size, dtype=np.int32)
         # All pairs, including same-region folds, go through the crossing test.
         # Only clearances require opposing, locally non-adjacent surfaces.
         self.policy = np.full((self.n, self.n), 2, np.uint8)
@@ -239,7 +242,7 @@ class Detector:
             if n:
                 ct.memmove(hits.ctypes.data, view, hits.nbytes)
             return hits
-        # An earlier ABI 4 library still accepts the caller-owned buffer.
+        # Libraries without the optional buffered query use caller-owned storage.
         size = getattr(self.local, 'capacity', max(16384, len(f)))
         while True:
             hits = np.empty(size, dtype=_HIT)

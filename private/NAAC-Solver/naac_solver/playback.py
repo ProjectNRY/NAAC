@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: LicenseRef-NGPL-3.0
 """Prepare an offline review with frame files, a movie and vector overlays."""
 import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 import zlib
 
 import numpy as np
@@ -103,6 +107,10 @@ def _png(pixels):
             +block(b'IDAT',zlib.compress(rows.tobytes(),3))+block(b'IEND',b''))
 
 
+class EncoderError(RuntimeError):
+    """Only an encoder failure should cause a second pass in PNG mode."""
+
+
 class Writer:
     """Stream paired viewport frames to disk. Memory is independent of clip length."""
     def __init__(self,root,w,h,*,png=False):
@@ -118,19 +126,25 @@ class Writer:
             args=[ffmpeg,'-nostdin','-v','error','-y','-f','rawvideo','-pix_fmt','rgb24',
                   '-s:v',f'{w}x{h}','-i','pipe:0','-an','-c:v','libwebp','-quality','90',
                   '-compression_level','2','-start_number','0','-f','image2','%06d.webp']
-            with (self.path.parent/'Encoder.log').open('ab') as log:
-                self.pipe=subprocess.Popen(args,cwd=self.path,stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,stderr=log,bufsize=w*h*3,
-                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            try:
+                with (self.path.parent/'Encoder.log').open('ab') as log:
+                    self.pipe=subprocess.Popen(args,cwd=self.path,stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,stderr=log,bufsize=w*h*3,
+                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            except OSError as exc:
+                raise EncoderError('无法启动回放压缩进程') from exc
         self.ext='webp' if self.pipe else 'png'
 
-    def write(self,pixels):
-        if pixels.shape!=(self.h,self.w,3) or pixels.dtype!=np.uint8:
-            raise ValueError('回放画面尺寸有误')
+    def write(self,frame):
         if self.pipe:
-            self.pipe.stdin.write(memoryview(pixels).cast('B'))
+            if frame.shape!=(self.h,self.w,3) or frame.dtype!=np.uint8:
+                raise ValueError('回放画面尺寸有误')
+            try:
+                self.pipe.stdin.write(memoryview(frame).cast('B'))
+            except OSError as exc:
+                raise EncoderError('写入回放压缩进程失败') from exc
         else:
-            (self.path/f'{self.count:06d}.png').write_bytes(_png(pixels))
+            (self.path/f'{self.count:06d}.png').write_bytes(frame)
         self.count+=1
 
     def close(self,abort=False):
@@ -148,13 +162,14 @@ class Writer:
             except subprocess.TimeoutExpired:
                 pipe.kill()
                 pipe.wait()
-                raise RuntimeError('画面压缩进程未能退出')
+                raise EncoderError('画面压缩进程未能退出')
             if status and not abort:
-                raise RuntimeError('画面压缩失败，见 Encoder.log')
+                raise EncoderError('画面压缩失败，见 Encoder.log')
         if not abort:
             for t in range(self.count):
-                if (self.path/f'{t:06d}.{self.ext}').stat().st_size<32:
-                    raise RuntimeError(f'回放缺失 F{t}')
+                path=self.path/f'{t:06d}.{self.ext}'
+                if not path.is_file() or path.stat().st_size<32:
+                    raise EncoderError(f'回放缺失 F{t}')
 
 
 def render_page(target,page,payload,overlays,count):
@@ -200,53 +215,111 @@ def overlay_frames(a,b,cam,progress):
         yield record
 
 
+def _view(root, before, after):
+    """Reuse the acquisition camera. Standalone or older jobs can reconstruct it."""
+    path = root/'View.json'
+    columns = 1 if before is after else 2
+    if path.is_file():
+        view = json.loads(path.read_text(encoding='utf8'))
+        if (view.get('frames') == before.n and view.get('columns') == columns
+                and (view.get('width'), view.get('height')) == (columns*WIDTH//2, HEIGHT)
+                and view.get('fps') == before.fps and np.shape(view.get('basis')) == (3,3)
+                and np.shape(view.get('centres')) == (before.n,3)
+                and 0. < view.get('scale', 0.) < float('inf')):
+            return view
+    return camera(before, after)
+
+
+def _ordered_frames(render, count, workers):
+    """Keep only a bounded window of rasters in flight, including on Python 3.11."""
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='NAAC-preview') as pool:
+        try:
+            for t in range(count):
+                pending.append(pool.submit(render, t))
+                if len(pending) >= workers+1:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
+        finally:
+            for task in pending:
+                task.cancel()
+
+
 def software(root,before,after,progress=None,*,png=False):
-    """Software preview of the two captured triangle sequences."""
+    """Render independent frames off the Blender thread and encode in presentation order."""
     import ctypes as ct
-    import time
     started=time.perf_counter()
-    cam=camera(before,after)
+    cam=_view(root,before,after)
     proj=Projection(cam)
-    dll=kernels()
-    call=dll.cc_preview
+    call=kernels().cc_preview
     call.argtypes=[ct.c_int]*4+[ct.c_void_p]*3
     call.restype=ct.c_int
+    samples=(before,after)[:proj.columns]
+    workers=min(before.n,6,max(1,(os.cpu_count() or 2)-1))
+    width=proj.w//proj.columns
+    # The two independent depth buffers cover just their own half. Keep
+    # overlay coordinates and the centre line identical to Projection.screen.
+    blank=np.empty((proj.h,width,3),dtype=np.uint8)
+    blank[:]=[50,57,68]
     writer=Writer(root,proj.w,proj.h,png=png)
+    encode_png=writer.ext=='png'
+    def render(t):
+        panels=[]
+        for d in samples:
+            image=blank.copy()
+            p=np.ascontiguousarray(d.x[t]@proj.matrix.T,dtype='f8')
+            p-=proj.center[t]
+            p[:,0]+=width*.5
+            p[:,2]=proj.h*.5-p[:,2]
+            f=np.ascontiguousarray(d.f[t],dtype='i4')
+            if p.shape!=(len(p),3) or f.shape!=(len(f),3):
+                raise ValueError('人台采样维度错误')
+            code=call(width,proj.h,len(p),len(f),p.ctypes.data,f.ctypes.data,image.ctypes.data)
+            if code:
+                raise RuntimeError(f'回放网格错误 {code}，F{t}')
+            panels.append(image)
+        rgb=panels[0] if proj.columns==1 else np.concatenate(panels,axis=1)
+        if proj.columns==2:
+            rgb[:,width-1:width+1]=[29,36,46]
+        return _png(rgb) if encode_png else rgb
+
+    frames=_ordered_frames(render,before.n,workers)
     try:
-        for t in range(before.n):
-            rgb=np.empty((proj.h,proj.w,3),'u1')
-            rgb[:]=[50,57,68]
-            for j,d in enumerate((before,after)[:proj.columns]):
-                p=np.ascontiguousarray(proj.mesh(d.x[t],t,j),dtype='f8')
-                p[:,0]+=proj.w*.5
-                p[:,2]=proj.h*.5-p[:,2]
-                f=np.ascontiguousarray(d.f[t],dtype='i4')
-                if p.shape!=(len(p),3) or f.shape!=(len(f),3): raise ValueError('人台采样维度错误')
-                code=call(proj.w,proj.h,len(p),len(f),p.ctypes.data,f.ctypes.data,rgb.ctypes.data)
-                if code: raise RuntimeError(f'回放网格错误 {code}，F{t}')
-            if proj.columns==2:
-                rgb[:,proj.w//2-1:proj.w//2+1]=[29,36,46]
-            writer.write(rgb)
-            if progress and (t%10==0 or t==before.n-1):progress('制作网格回放',t+1,before.n)
+        last=0.
+        if progress: progress('后台绘制回放',0,before.n)
+        for i,frame in enumerate(frames,1):
+            writer.write(frame)
+            now=time.perf_counter()
+            if progress and (now-last >= .2 or i==before.n):
+                progress('后台绘制回放',i,before.n)
+                last=now
         writer.close()
     except Exception:
         writer.close(abort=True)
         raise
-    cam.update(ext=writer.ext,seconds=time.perf_counter()-started,renderer='CPU 网格')
+    finally:
+        frames.close()
+    cam.update(ext=writer.ext,seconds=time.perf_counter()-started,renderer='后台网格',workers=workers)
     return cam
 
 
 def prepare(root,a,b,progress=None):
     cached=root/'Camera.json'
-    if cached.exists():
+    view=root/'View.json'
+    columns=1 if a is b else 2
+    if cached.is_file() and (not view.is_file() or cached.stat().st_mtime_ns>=view.stat().st_mtime_ns):
         cam=json.loads(cached.read_text(encoding='utf8'))
-        if (cam.get('frames')==a.n and cam.get('ext') in ('webp','png') and
+        if (cam.get('frames')==a.n and cam.get('columns',2)==columns and
+                cam.get('fps')==a.fps and cam.get('ext') in ('webp','png') and
                 all((root/'Frames'/f"{t:06d}.{cam['ext']}").is_file() for t in range(a.n))):
             return cam
+    start=time.perf_counter()
     try:
         cam=software(root,a,b,progress)
-    except (OSError,RuntimeError):
-        if not shutil.which('ffmpeg'): raise
+    except EncoderError:
+        if progress: progress('回放切换为 PNG',0,a.n)
         cam=software(root,a,b,progress,png=True)
+        cam['seconds']=time.perf_counter()-start
     cached.write_text(json.dumps(cam,ensure_ascii=False),encoding='utf8')
     return cam

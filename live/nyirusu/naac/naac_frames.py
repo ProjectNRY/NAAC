@@ -6,6 +6,26 @@ from threading import local
 import numpy as np
 
 FORMAT = 'character-collision-v3'
+PROTECTED_MM = 1.0
+
+
+def check_vertex_drift(original, evaluated, frame, *, vertex_label=None):
+    """Bound each protected vertex's world-space displacement, already in mm."""
+    if original.shape != evaluated.shape:
+        raise ValueError(f'区间外 F{frame} 的主体顶点数量发生变化，已拒绝修正')
+    if np.array_equal(original, evaluated) and np.isfinite(original).all():
+        return 0.
+    delta = evaluated - original
+    squared = np.einsum('ij,ij->i', delta, delta)
+    peak = float(np.sqrt(squared.max(initial=0.)))
+    if not np.isfinite(peak):
+        raise ValueError(f'区间外 F{frame} 的主体顶点坐标无效，已拒绝修正')
+    if peak > PROTECTED_MM:
+        index = int(squared.argmax())
+        where = vertex_label(index) if vertex_label else f'主体顶点 {index}'
+        raise ValueError(f'F{frame} 顶点偏移 {peak:.8g} mm，超过 {PROTECTED_MM:g} mm，'
+                         f'已拒绝修正。位置为{where}')
+    return peak
 
 
 class FaceWriter:
